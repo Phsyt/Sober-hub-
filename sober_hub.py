@@ -32,8 +32,15 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from datetime import datetime, timezone
 
-VERSION = "5.7.0"   # bump this and push the file to GitHub to roll out an update
+VERSION = "5.8.0"   # bump this and push the file to GitHub to roll out an update
 WHATS_NEW = [   # shown in the "Sober Hub updated automatically!" popup after an update; edit this list for each release (keep each line under 200 characters)
+    "Robux balance now refreshes every 30 seconds and when you come back to the window",
+    "Join friend on the game page now loads fresh friend data, and is also in the game right-click menu",
+    "New server finder: sort by 2-3 open slots, ping, fullest, emptiest or friends, with player faces",
+    "New filter hides servers with cloned avatars or faces you marked as bacon/bot",
+    "Fixed: the Touch mode switch wrote an invalid value that could stop Sober from starting",
+]
+CHANGELOG_OLD = [
     "New Server hop: jump to a different public server (skips your recent ones and full or empty ones, prefers low ping) from the game page, the game right-click menu and Home",
     "New Play later list: add games from the right-click menu or the game page. They show on Home and in Library and leave the list when you play them",
     "New Healthy play settings: break reminders every 30 to 120 minutes and an optional daily play limit, with a pop-up and a desktop alert",
@@ -42,24 +49,12 @@ WHATS_NEW = [   # shown in the "Sober Hub updated automatically!" popup after an
     "New Health check in Hub Settings: tests Sober, your Roblox session, the connection and the optional tools (ffmpeg, desktop alerts) and tells you what to fix",
     "Block / Unblock removed: Roblox rejects it when it comes from outside the app. Blocked users can still be managed on roblox.com (Roblox Settings > Privacy)",
 ]
-CHANGELOG_OLD = [   # the previous version's notes, shown under Settings > Updates
-    "Friends now show when they were last online: Sober Hub remembers the last time it saw each friend online (tracked while the hub is open). Shown on Friends, the friend card and Profile",
-    "If a friend went offline while playing, you also see which game they were in (\"was playing Adopt Me!\"). Profile also shows the last game seen",
-    "Offline friends are sorted by who was online most recently",
-    "New Recent activity feed on the Friends page: who came online, started a game or went offline, with times. You can clear it any time",
-    "Last-online tracking keeps running even when friend notifications are switched off",
-    "New Quiet hours in Settings: no friend pop-ups, chimes or desktop alerts during the hours you pick",
-    "Friends CSV export now includes last online time and last game",
-    "Custom death sound fixed: the hub checks the audio format (Ogg Vorbis for ouch.ogg), refuses Opus and WAV files with a clear reason, and never installs a file under the wrong format",
-    "Installing a custom death sound warns you if the built-in old-oof switch is on, because the two can conflict",
-    "New update log: Settings > Updates lists what is new in this version and the previous one",
-]
 REPO_RAW = "https://raw.githubusercontent.com/Phsyt/Sober-hub-/main/sober_hub.py"
 ARGV = list(sys.argv)   # sys.argv[0] is overwritten later for the window class, so keep the real command line for restarts
 D = os.path.expanduser("~/.config/sober-hub"); F = D + "/data.json"
 SC = os.path.expanduser("~/.var/app/org.vinegarhq.Sober/config/sober/config.json")
 APP = "org.vinegarhq.Sober"
-DEF = {"user": None, "favs": [], "history": [], "play": {}, "notes": {}, "css": "", "daily": {}, "pinned": [], "collections": {}, "hidden_games": [], "hidden_chat": {}, "privs": [], "upd_notice": None, "nicks": {}, "later": [], "capi": {"url": "", "method": "GET", "headers": "", "body": "", "path": ""},
+DEF = {"user": None, "favs": [], "history": [], "play": {}, "notes": {}, "css": "", "daily": {}, "pinned": [], "collections": {}, "hidden_games": [], "hidden_chat": {}, "privs": [], "upd_notice": None, "nicks": {}, "later": [], "bacon": [], "capi": {"url": "", "method": "GET", "headers": "", "body": "", "path": ""},
        "opts": {"cmd": "flatpak run " + APP, "recs": "better", "hero": "hub", "notify": "pinned", "autoupd": "1", "nsound": "1", "nonline": "1", "ndesk": "1", "backhub": "1", "qon": "0", "qs": "23:00", "qe": "07:00", "brk": "0", "brkmin": "60", "lim": "0"},
        "theme": {"bg": "#1a1210", "panel": "#271a16", "accent": "#ff8a3d", "green": "#ff8a3d", "text": "#fff0e6", "radius": "8", "font": "system-ui", "tile": "150", "compact": "0"}}
 OLD_THEME = {"bg": "#18191d", "panel": "#232527", "accent": "#335fff", "green": "#00b06f", "text": "#f7f7f8"}   # the previous default (the "Roblox Dark" preset)
@@ -432,12 +427,33 @@ def roblox_discover(a):
         except Exception: continue
     return out
 
+def _srv_page(place, sort="Desc", cursor="", limit=100):
+    r = req(f"https://games.roblox.com/v1/games/{int(place)}/servers/Public?sortOrder={sort}&excludeFullGames=true&limit={limit}" + (f"&cursor={urllib.parse.quote(cursor)}" if cursor else ""))
+    return [{"id": s["id"], "playing": s.get("playing", 0), "max": s.get("maxPlayers", 0), "ping": s.get("ping"), "fps": round(s.get("fps") or 0),
+             "tokens": (s.get("playerTokens") or [])[:5]} for s in r.get("data", [])], r.get("nextPageCursor")
+
 def servers(a):
-    """One page of public servers for a place, with the cursor for the next page."""
-    sort = "Asc" if a.get("sort") == "Asc" else "Desc"; c = a.get("cursor") or ""
-    r = req(f"https://games.roblox.com/v1/games/{int(a['place'])}/servers/Public?sortOrder={sort}&limit=50" + (f"&cursor={urllib.parse.quote(c)}" if c else ""))
-    return {"list": [{"id": s["id"], "playing": s["playing"], "max": s["maxPlayers"], "ping": s.get("ping"), "fps": round(s.get("fps") or 0)} for s in r["data"]],
-            "next": r.get("nextPageCursor")}
+    """Up to 3 pages of public servers (fullest first, plus one page of emptiest), for the server finder."""
+    out, cur, err = {}, "", None
+    try:
+        for _ in range(3):
+            l, cur = _srv_page(a["place"], "Desc", cur)
+            out.update({x["id"]: x for x in l})
+            if not cur: break
+        if cur: out.update({x["id"]: x for x in _srv_page(a["place"], "Asc")[0]})
+    except Exception as e: err = str(e)
+    if not out and err: raise Exception(err)
+    return {"list": list(out.values())}
+
+def faces(a):
+    """Headshots for anonymous player tokens. Roblox gives no names for them."""
+    items = [{"requestId": t, "token": t, "type": "AvatarHeadShot", "targetId": 0, "size": "48x48", "format": "Png"} for t in a["tokens"][:500]]
+    out = {}
+    for c in chunks(items, 100):
+        try: r = req("https://thumbnails.roblox.com/v1/batch", c)
+        except Exception: break
+        out.update({x["requestId"]: x["imageUrl"] for x in r.get("data", []) if x.get("imageUrl")})
+    return {"faces": out}
 
 def fill_user(i, name, display):
     """Build and store the hub user record (profile, friend count, Robux when logged in)."""
@@ -446,9 +462,21 @@ def fill_user(i, name, display):
          "friends": req(f"https://friends.roblox.com/v1/users/{i}/friends/count")["count"],
          "created": req(f"https://users.roblox.com/v1/users/{i}").get("created", "")[:10]}
     try: u["robux"] = req(f"https://economy.roblox.com/v1/users/{i}/currency")["robux"]
-    except Exception: pass
+    except Exception:
+        old = load().get("user") or {}
+        if old.get("id") == i and old.get("robux") is not None: u["robux"] = old["robux"]
     with lock: d = load(); d["user"] = u; store(d)
     return u
+
+def robux(_a):
+    """Current balance only (cheap enough to poll)."""
+    u = load().get("user")
+    if not u or not load().get("cookie"): return {"robux": None}
+    n = req(f"https://economy.roblox.com/v1/users/{u['id']}/currency")["robux"]
+    with lock:
+        d = load()
+        if d.get("user") and d["user"].get("id") == u["id"]: d["user"]["robux"] = n; store(d)
+    return {"robux": n}
 
 def user(a):
     """Look up a public profile by username (read-only mode, no login)."""
@@ -734,7 +762,7 @@ def friends(a):
     for f in fl:
         p = show.get(f["id"], {}); r = LS.get(f["id"]) or {}
         out.append({"id": f["id"], "name": nm[f["id"]][0], "display": nm[f["id"]][1], "avatar": av.get(f["id"]),
-                    "status": p.get("userPresenceType", 0), "place": p.get("rootPlaceId"), "job": p.get("gameId"), "where": p.get("lastLocation"),
+                    "status": p.get("userPresenceType", 0), "place": p.get("rootPlaceId"), "job": p.get("gameId"), "universe": p.get("universeId"), "where": p.get("lastLocation"),
                     "seen": r.get("t") or 0, "sing": bool(r.get("ing")), "sgame": r.get("g") or "", "splace": r.get("p"), "gt": r.get("gt") or 0})
     nk = load().get("nicks") or {}
     for o in out:   # a nickname replaces the display name everywhere in the hub; the real one is kept as "real"
@@ -899,6 +927,7 @@ def launch(a):
     if place:   # Sober can only run one game at a time
         if ACTIVE: raise Exception("A game is already running (" + sorted(ACTIVE.values(), key=lambda v: v["t0"])[0]["name"] + "). Leave it or close Sober first.")
         if sober_running(): raise Exception("Sober is already running. Leave the game or close Sober (Sober Settings > Stop Sober) before launching another one.")
+    cfg_repair()
     cmd = shlex.split(load()["opts"]["cmd"])
     if place:
         u = f"roblox://experiences/start?placeId={int(place)}"
@@ -978,6 +1007,27 @@ def cfg_write(cfg, head):
     with open(tmp, "w", encoding="utf-8") as f: f.write((head + "\n" if head else "") + json.dumps(cfg, indent=4) + "\n")
     os.replace(tmp, SC)
 
+BOOL_KEYS = ("allow_gamepad_permission", "bring_back_oof", "close_on_leave", "discord_rpc_enabled", "discord_rpc_show_join_button", "enable_gamemode", "enable_hidpi",
+             "enable_mobile_home_screen", "server_location_indicator_enabled", "use_console_experience", "use_libsecret", "use_opengl")
+TOUCH = ("off", "on", "fake-off")
+CLOCK = threading.RLock()
+
+def cfg_fix(cfg):
+    """Repair values with the wrong type (older builds wrote touch_mode as true/false). Returns True if anything changed."""
+    changed = False
+    t = cfg.get("touch_mode")
+    if "touch_mode" in cfg and t not in TOUCH: cfg["touch_mode"] = "on" if t is True else "off"; changed = True
+    for k in BOOL_KEYS:
+        if k in cfg and not isinstance(cfg[k], bool): cfg[k] = str(cfg[k]).lower() in ("true", "1", "on"); changed = True
+    return changed
+
+def cfg_repair():
+    with CLOCK:
+        try:
+            cfg, head = cfg_read()
+            if cfg and cfg_fix(cfg): cfg_write(cfg, head)
+        except Exception: pass
+
 def sober(_):
     """Sober's install state, version, whether it is running, and its parsed config."""
     inst = bool(shutil.which("flatpak")) and _run(["flatpak", "info", APP]).returncode == 0
@@ -1034,7 +1084,13 @@ def doctor(_a):
 
 def sober_set(a):
     """Merge settings into Sober's config.json: `fflags` is merged, `fflag_del` removes flags, any other key is set directly. Sober reads the file at startup, so it must be restarted."""
+    with CLOCK: return _sober_set(a)
+
+def _sober_set(a):
+    for k, v in a.items():
+        if (k in BOOL_KEYS and not isinstance(v, bool)) or (k == "touch_mode" and v not in TOUCH): raise Exception("Invalid value for " + k)
     cfg, head = cfg_read()
+    cfg_fix(cfg)
     for k, v in a.items():
         if k == "fflags": cfg.setdefault("fflags", {}).update(v)
         elif k == "fflag_del":
@@ -1089,7 +1145,7 @@ def imp(a):
 def state(_):
     """Everything the UI needs, minus the cookie itself (only a `connected` flag is exposed)."""
     d = load(); c = bool(d.pop("cookie", None)); d["connected"] = c; d["version"] = VERSION
-    d["changelog"] = [{"v": VERSION, "notes": WHATS_NEW}, {"v": "5.5.0", "notes": CHANGELOG_OLD}]; return d
+    d["changelog"] = [{"v": VERSION, "notes": WHATS_NEW}, {"v": "5.7.0", "notes": CHANGELOG_OLD}]; return d
 
 def rbx(a):
     """Generic proxy to Roblox APIs for the UI. Only https://*.roblox.com is allowed."""
@@ -1326,7 +1382,7 @@ def mods_dir(_a):
     os.makedirs(OVL, exist_ok=True)
     subprocess.Popen(["xdg-open", OVL], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); return {"ok": True}
 
-R = {"state": state, "lastplayed": lastplayed, "open": open_url, "rbx": rbx, "me": me, "game": lambda a: ginfo(a["place"]), "search": search, "servers": servers,
+R = {"state": state, "lastplayed": lastplayed, "open": open_url, "rbx": rbx, "me": me, "game": lambda a: ginfo(a["place"]), "search": search, "servers": servers, "faces": faces, "robux": robux,
      "user": user, "connect": connect, "ql_start": ql_start, "ql_poll": ql_poll, "ql_cancel": ql_cancel,
      "upd_status": upd_status, "upd_check": upd_check, "upd_ack": upd_ack, "upd_restart": upd_restart, "disconnect": disconnect, "friends": friends, "frequests": frequests, "discover": discover, "capi_test": capi_test, "launch": launch,
      "active": active, "dnotify": dnotify, "focus": lambda a: {"ok": focus_hub()}, "heal": lambda a: heal(a["places"]), "hist_del": hist_del, "sober": sober, "sober_set": sober_set, "sober_update": sober_update,
@@ -1485,7 +1541,7 @@ const cssFix=s=>String(s||'').replace(/url\(\s*(['"]?)file:\/\/([^)'"]+)\1\s*\)/
 function apply(){const t=S.theme;let c=':root{';for(const k in t)c+='--'+k+':'+t[k]+(k=='radius'||k=='tile'?'px':'')+';';$('#theme').textContent=c+'}';document.body.classList.toggle('compact',t.compact=='1');$('#user').textContent=cssFix(S.css)}
 const actHTML=()=>ACT.length?`<span class=pill id=act style="background:var(--green);cursor:pointer" onclick="openGame(${ACT[0].place})">▶ ${esc(ACT[0].name)} · ${fmt(ACT[0].secs)}</span>`:'<span id=act></span>';
 async function load(){S=await api('state');apply();
- $('header').innerHTML=`<span class=logo>🧊 Sober Hub</span><input id=ts placeholder="Search games, paste a link or ID… (Ctrl+K)" onkeydown="if(event.key=='Enter'){const l=parseLink(this.value);if(l)openGame(l.place);else{pendingQ=this.value;go('games')}}"><span class=sp></span>${actHTML()}${S.user&&S.user.robux!=null?`<span class=pill>R$ ${S.user.robux.toLocaleString()}</span>`:''}${S.user?`<img src="${esc(S.user.avatar)}" style="width:32px;height:32px;border-radius:50%;cursor:pointer" onclick="go('account')">`:`<span class=pill style="cursor:pointer" onclick="go('account')">Connect</span>`}`;
+ $('header').innerHTML=`<span class=logo>🧊 Sober Hub</span><input id=ts placeholder="Search games, paste a link or ID… (Ctrl+K)" onkeydown="if(event.key=='Enter'){const l=parseLink(this.value);if(l)openGame(l.place);else{pendingQ=this.value;go('games')}}"><span class=sp></span>${actHTML()}${S.user&&S.user.robux!=null?`<span class=pill id=rbx>R$ ${S.user.robux.toLocaleString()}</span>`:''}${S.user?`<img src="${esc(S.user.avatar)}" style="width:32px;height:32px;border-radius:50%;cursor:pointer" onclick="go('account')">`:`<span class=pill style="cursor:pointer" onclick="go('account')">Connect</span>`}`;
  $('nav').innerHTML=Object.entries(TABS).map(([k,v])=>`<a data-t=${k} class="${k==tab?'on':''}" onclick="go('${k}')">${v}</a>`).join('')+`<a class=so onclick="openSober()">🚀 Open Sober</a>`;
  badge();
  if(tab!='game'){$('#main').innerHTML=await PAGES[tab]();AFTER[tab]&&AFTER[tab]()}}
@@ -1539,9 +1595,12 @@ const tile=(g,sub)=>(GM[g.place]=g,`<div class=tile onclick="openGame(${g.place}
 const dtile=g=>tile(g,`${g.like!=null?'👍 '+g.like+'% · ':''}👤 ${(g.playing||0).toLocaleString()}`);
 function setFriends(l){const pn=new Set(S.pinned||[]);l.sort((a,b)=>(pn.has(b.id)-pn.has(a.id))||((ORD[a.status]??3)-(ORD[b.status]??3)));FR=l;setTitle(l);return l}
 const frs=l=>l.map(f=>`<div class=fr onclick="showFriend(${f.id})" oncontextmenu="friendMenu(event,${f.id})"><div class=ava><img src="${esc(f.avatar||'')}"><span class="dot s${f.status}"></span></div><b>${(S.pinned||[]).includes(f.id)?'⭐ ':''}${esc(f.display)}</b><small>${f.status==2?esc(f.where||'In game'):f.status==1?'Online':f.status==0&&f.seen?esc(agoS(f.seen)):''}</small></div>`).join('')||'<small>No friends found</small>';
-async function play(place,name,icon,job,code){const r=await api('launch',{place,name,icon,job,code});if(!r.error&&(S.later||[]).some(x=>x.place==place))save({later:S.later.filter(x=>x.place!=place)},1);toast(r.error?r.error:'Launching in Sober…',r.error?7000:0);setTimeout(load,900);setTimeout(pollActive,2500)}
+async function play(place,name,icon,job,code){let r=await api('launch',{place,name,icon,job,code});
+ if(r.error&&/already running/i.test(r.error)&&await ask('Sober is already running. Close it and join?',{ok:'Close & join',title:'Sober is running'})){await api('sober_kill',{});await new Promise(z=>setTimeout(z,2000));r=await api('launch',{place,name,icon,job,code})}
+ if(!r.error&&(S.later||[]).some(x=>x.place==place))save({later:S.later.filter(x=>x.place!=place)},1);toast(r.error?r.error:'Launching in Sober…',r.error?7000:0);setTimeout(load,900);setTimeout(pollActive,2500)}
 function pl(place,job,code){const g=cur&&cur.place==place?cur:(S.favs.find(f=>f.place==place)||S.history.find(f=>f.place==place)||{});play(place,g.name||'',g.icon||'',job||null,code||null)}
-function joinFriend(id){const f=FR.find(x=>x.id==id);if(!f)return;if(f.status==2&&f.place){play(f.place,f.where||'',null,f.job)}else toast(f.status==2?'Game not joinable':'Friend is not in a game')}
+async function joinFriend(id){const l=await api('friends');if(Array.isArray(l))setFriends(l);const f=FR.find(x=>x.id==id);if(!f)return toast('Could not load that friend');
+ if(f.status==2&&f.place&&!f.job)return toast('Roblox is hiding their server (their join privacy settings)',6000);if(f.status==2&&f.place){play(f.place,f.where||'',null,f.job)}else toast(f.status==2?'Game not joinable':'Friend is not in a game')}
 function heroHTML(g,label){LP=g;const l=lastSrv(g.place),p2=S.play[g.place];
  return `<div class="card hero"><div class=row style="gap:16px"><img src="${esc(g.icon||'')}" onerror="this.style.opacity=.2"><div style="flex:1;min-width:200px"><small>${esc(label)}</small><h2 style="margin:0">${esc(g.name||g.place)}</h2><small>${g.playing!=null?'👤 '+g.playing.toLocaleString()+' playing now · ':''}${p2?fmt(p2.secs)+' played via Sober Hub':'Not played via Sober Hub yet'}</small></div><button class="btn play" onclick="play(LP.place,LP.name,LP.icon)">▶ Play in Sober</button>${l?`<button class="btn alt" onclick="pl(${g.place},'${esc(l.job||'')}','${esc(l.code||'')}')">↩ Last server</button>`:''}<button class="btn alt" onclick="openGame(${g.place})">Details</button></div></div>`}
 const contHTML=()=>{const h=hist(),seen=new Set(h.map(x=>String(x.place))),ex=RC.filter(g=>!seen.has(String(g.place))&&!hidSet().has(String(g.place)));
@@ -1584,10 +1643,10 @@ stats(){const e=Object.entries(S.play).sort((a,b)=>b[1].secs-a[1].secs),mx=e[0]?
  <div class=row style="margin-bottom:10px"><button class="btn alt" onclick="expCSV()">Export playtime CSV</button></div>
  ${e.map(([p,v])=>`<div class=card><div class=row><b style="flex:1">${esc(v.name||p)}</b><button class="btn sm" onclick="pl(${p})">Play</button></div><small>${fmt(v.secs)} · ${v.launches} launches · longest ${fmt(v.longest||0)} · last ${ago(v.last)}</small><div class=bar style="width:${v.secs/mx*100}%"></div></div>`).join('')}<small>Counts while the Sober process launched from the hub is running.</small>`},
 async sober(){const s=await api('sober'),c=s.cfg||{},ff=c.fflags||{};SOB=ff;
- const tg=(k,l)=>`<label style="display:block;margin:6px 0"><input type=checkbox ${c[k]?'checked':''} onchange="api('sober_set',{${k}:this.checked}).then(()=>toast('Saved'))"> ${l}</label>`;
+ const tg=(k,l)=>`<label style="display:block;margin:6px 0"><input type=checkbox ${c[k]?'checked':''} onchange="setSober('${k}',this.checked)"> ${l}</label>`;
  return `<h2>Sober settings</h2><div class=card>Status: <b>${s.installed?'✅ Sober installed':'❌ Not found'}</b>${s.version?' · v'+esc(s.version):''}${s.running?' · 🟢 running':''}${s.installed?'':'<small>sudo apt install flatpak, then: flatpak install flathub org.vinegarhq.Sober</small>'}<small>${esc(s.path)}</small>
  <div class=row style="margin-top:8px"><button class=btn onclick="soberUpd(this)">⬆ Update Sober</button><button class="btn alt" onclick="api('sober_kill',{}).then(()=>{toast('Sober stopped');go('sober')})">⏹ Stop Sober</button><button class="btn alt" onclick="api('sober_dir',{})">📂 Config folder</button></div></div>
- <div class=card>${tg('discord_rpc_enabled','Discord Rich Presence')}${tg('use_opengl','Use OpenGL renderer')}${tg('bring_back_oof','Bring back old death sound')}${tg('close_on_leave','Close Sober when leaving a game')}${tg('allow_gamepad_permission','Allow gamepad access')}${tg('enable_hidpi','HiDPI scaling')}${tg('touch_mode','Touch mode')}${tg('server_location_indicator_enabled','Server location indicator')}
+ <div class=card>${tg('discord_rpc_enabled','Discord Rich Presence')}${tg('use_opengl','Use OpenGL renderer')}${tg('bring_back_oof','Bring back old death sound')}${tg('close_on_leave','Close Sober when leaving a game')}${tg('allow_gamepad_permission','Allow gamepad access')}${tg('enable_hidpi','HiDPI scaling')}<label style="display:block;margin:6px 0">Touch mode <select onchange="setSober('touch_mode',this.value)">${[['off','Off'],['on','On (mobile UI)'],['fake-off','On (desktop UI)']].map(([v,n])=>`<option value=${v} ${(c.touch_mode===true?'on':c.touch_mode||'off')==v?'selected':''}>${n}</option>`).join('')}</select></label>${tg('server_location_indicator_enabled','Server location indicator')}
  <div class=row style="margin-top:10px">FPS cap <input id=fps type=number value="${ff.DFIntTaskSchedulerTargetFps||''}" placeholder=60 style="width:90px"><button class=btn onclick="api('sober_set',{fflags:{DFIntTaskSchedulerTargetFps:+$('#fps').value}}).then(()=>toast('Saved'))">Set</button></div></div>
  <div class=card><b>Fast Flags</b><small>Advanced — wrong flags can break Sober. Values: true / false, numbers or text.</small><table>${Object.entries(ff).map(([k,v],i)=>`<tr><td><code>${esc(k)}</code></td><td>${esc(JSON.stringify(v))}</td><td style="text-align:right"><button class="btn alt sm" onclick="ffDel(${i})">Remove</button></td></tr>`).join('')||'<tr><td><small>None set</small></td></tr>'}</table>
  <div class=row style="margin-top:8px"><input id=ffk placeholder="Flag name" style="flex:1"><input id=ffv placeholder=Value style="width:140px"><button class=btn onclick="ffAdd()">Add / update</button></div></div>
@@ -1711,17 +1770,37 @@ async function rmColl(ci,gi){const C=JSON.parse(JSON.stringify(S.collections||{}
 async function addToColl(v){if(v==='')return;const C=JSON.parse(JSON.stringify(S.collections||{}));let n;if(v=='new'){n=(await askText('Collection name','',{title:'New collection'})||'').trim();if(!n)return}else n=Object.keys(C)[+v];
  C[n]=C[n]||[];if(!C[n].some(x=>x.place==cur.place))C[n].push({place:cur.place,name:cur.name,icon:cur.icon});await save({collections:C});openGame(cur.place)}
 async function openGame(p,focus){if(tab!='game')PT=tab;tab='game';document.querySelectorAll('nav a.on').forEach(a=>a.classList.remove('on'));$('#main').innerHTML='Loading…';const g=await api('game',{place:p});if(g.error){$('#main').innerHTML=esc(g.error);return}cur=g;
- const pl2=S.play[p]||{},h=lastSrv(p),isF=S.favs.some(f=>f.place==p),C=S.collections||{},fp=FR.filter(f=>f.status==2&&String(f.place)==String(p));
+ const pl2=S.play[p]||{},h=lastSrv(p),isF=S.favs.some(f=>f.place==p),C=S.collections||{};
  $('#main').innerHTML=`<a class="btn alt" onclick="go(PT||'games')">← Back</a><div class=card><div class=row style="align-items:flex-start;gap:20px"><img src="${esc(g.icon)}" style="width:200px;border-radius:var(--radius)"><div style="flex:1;min-width:260px"><h2 style="margin:0">${esc(g.name)}</h2><small>By ${esc(g.creator)} · updated ${g.updated} · max ${g.maxp} players</small>
  <p><span class=stat><b>${g.like!=null?'👍 '+g.like+'%':'—'}</b>rating</span><span class=stat><b>${g.playing.toLocaleString()}</b>playing</span><span class=stat><b>${g.visits.toLocaleString()}</b>visits</span><span class=stat><b>${g.favs.toLocaleString()}</b>favorites</span></p>
  <button class="btn play" onclick="pl(${p})">▶ Play</button>${h?`<button class=btn onclick="pl(${p},'${esc(h.job||'')}','${esc(h.code||'')}')">↩ Last server</button>`:''}<button class="btn alt" onclick="fav(cur,${!isF}).then(()=>openGame(${p}))">${isF?'★ Favorited':'☆ Favorite'}</button><button class="btn alt" onclick="laterToggle(cur).then(()=>openGame(${p}))">${(S.later||[]).some(x=>x.place==p)?'🕒 In Play later':'🕒 Play later'}</button>${S.connected?'<button class="btn alt" onclick="vote(true)">👍</button><button class="btn alt" onclick="vote(false)">👎</button><button class="btn alt" onclick="rfav()">❤ Favorite on Roblox</button>':''}
  <div class=row style="margin-top:6px"><select onchange="addToColl(this.value)"><option value="">＋ Add to collection…</option>${Object.keys(C).map((n,i)=>`<option value=${i}>${esc(n)}</option>`).join('')}<option value=new>New collection…</option></select><button class="btn alt sm" onclick="copy('https://www.roblox.com/games/${p}')">Copy link</button><button class="btn alt sm" onclick="copy('roblox://experiences/start?placeId=${p}')">Copy launch link</button><button class="btn alt sm" onclick="open_('https://www.roblox.com/games/${p}')">Open on roblox.com</button></div></div></div>
  <p>${esc(g.desc)}</p><span class=stat><b>${fmt(pl2.secs||0)}</b>your time</span><span class=stat><b>${pl2.launches||0}</b>launches</span><span class=stat><b>${ago(pl2.last)}</b>last played</span></div>
- ${fp.length?`<div class=card><b>Friends playing this (${fp.length})</b><div class=rs style="margin-top:8px">${fp.map(f=>`<div class=fr onclick="joinFriend(${f.id})"><div class=ava><img src="${esc(f.avatar||'')}"><span class="dot s2"></span></div><b>${esc(f.display)}</b><small>Click to join</small></div>`).join('')}</div></div>`:''}
- <div class=card><b>Notes</b><textarea rows=3 onchange="save({notes:{${p}:this.value}})">${esc(S.notes[p]||'')}</textarea></div>${privCard(p)}<div class=card><b>Public servers</b><div class=row><button class="btn alt" onclick="srv(${p},'Asc')">Emptiest</button><button class="btn alt" onclick="srv(${p},'Desc')">Fullest</button><button class="btn alt" onclick="renderSV(${p},'ping')">Best ping (loaded)</button><button class="btn alt" onclick="randSrv(${p})">🎲 Random server</button><button class="btn alt" onclick="hop(${p})">🔀 Server hop</button></div><div id=sv></div></div>`;srv(p,'Asc');pvSaved(p);if(focus=='priv')setTimeout(()=>{const e=$('#privcard');e&&e.scrollIntoView({behavior:'smooth'})},400)}
-async function srv(p,sort,more){const el=$('#sv');if(!more){SV=[];SVC=null;el.innerHTML='Loading…'}const r=await api('servers',{place:p,sort,cursor:more?SVC:''});if(r.error){el.innerHTML=esc(r.error);return}SV=SV.concat(r.list);SVC=r.next;SVS=sort;renderSV(p)}
-function renderSV(p,by){const el=$('#sv');if(!el)return;const l=[...SV];if(by=='ping')l.sort((a,b)=>(a.ping??9999)-(b.ping??9999));
- el.innerHTML='<table>'+l.map(s=>`<tr><td>${s.playing}/${s.max}</td><td>${s.ping??'?'} ms</td><td>${s.fps} fps</td><td>${s.id.slice(0,8)}…</td><td style="text-align:right"><button class="btn sm" onclick="pl(${p},'${s.id}')">Join</button></td></tr>`).join('')+'</table>'+(SVC?`<button class="btn alt" onclick="srv(${p},SVS,1)">Load more servers</button>`:'')||'<small>No servers</small>'}
+ <div id=gf></div>
+ <div class=card><b>Notes</b><textarea rows=3 onchange="save({notes:{${p}:this.value}})">${esc(S.notes[p]||'')}</textarea></div>${privCard(p)}<div class=card><b>Public servers</b><div class=row style="margin-top:8px">Sort by <select id=svs onchange="SVS=this.value;renderSV(${p})">${SVOPT.map(([v,n])=>`<option value=${v} ${SVS==v?'selected':''}>${n}</option>`).join('')}</select><label><input type=checkbox ${SVB?'checked':''} onchange="SVB=this.checked;renderSV(${p})"> Hide likely bots / bacons</label><button class="btn alt" onclick="srv(${p})">↻ Refresh</button><button class="btn alt" onclick="randSrv(${p})">🎲 Random</button><button class="btn alt" onclick="hop(${p})">🔀 Server hop</button>${(S.bacon||[]).length?`<button class="btn alt" onclick="S.bacon=[];save({bacon:[]},1);renderSV(${p})">Clear marked faces</button>`:''}</div><small>Roblox shares up to 5 faces per server and no names. Click a face to mark it as bacon/bot.</small><div id=sv></div></div>`;srv(p);gameFriends(p);pvSaved(p);if(focus=='priv')setTimeout(()=>{const e=$('#privcard');e&&e.scrollIntoView({behavior:'smooth'})},400)}
+const SVOPT=[['best','Best: 2-3 open slots, low ping'],['ping','Lowest ping'],['full','Fullest'],['empty','Emptiest'],['friends','With my friends']];
+let SVF={},SVSEQ=0,SVB=true;
+const inGame=(f,p)=>f.status==2&&(String(f.place)==String(p)||(cur&&cur.place==p&&f.universe&&f.universe==cur.uid));
+async function gameFriends(p){const l=await api('friends');if(Array.isArray(l))setFriends(l);const el=$('#gf');if(!el||!cur||cur.place!=p)return;const fp=FR.filter(f=>inGame(f,p));
+ el.innerHTML=fp.length?`<div class=card><b>Friends playing this (${fp.length})</b><div class=rs style="margin-top:8px">${fp.map(f=>`<div class=fr onclick="joinFriend(${f.id})"><div class=ava><img src="${esc(f.avatar||'')}"><span class="dot s2"></span></div><b>${esc(f.display)}</b><small>${f.job?'Click to join':'Server hidden'}</small></div>`).join('')}</div></div>`:'';SV.length&&renderSV(p)}
+const faceKey=u=>String(u).replace(/^https:\/\/[^/]+\//,'');
+function svList(p){const open=s=>s.max-s.playing,ping=(a,b)=>(a.ping??9999)-(b.ping??9999),fr=s=>FR.filter(f=>f.job==s.id);
+ let l=SV.filter(s=>open(s)>0);
+ if(SVB){const bad=new Set(S.bacon||[]);l=l.filter(s=>{if(fr(s).length)return true;const k=s.tokens.map(t=>SVF[t]).filter(Boolean).map(faceKey);return new Set(k).size==k.length&&!k.some(x=>bad.has(x))})}
+ if(SVS=='best')l=l.filter(s=>open(s)>=2&&open(s)<=3).sort(ping);
+ else if(SVS=='friends')l=l.filter(s=>fr(s).length).sort(ping);
+ else if(SVS=='full')l.sort((a,b)=>open(a)-open(b)||ping(a,b));
+ else if(SVS=='empty')l.sort((a,b)=>a.playing-b.playing||ping(a,b));
+ else l.sort(ping);
+ return l}
+async function srv(p){const el=$('#sv');if(!el)return;const n=++SVSEQ;SV=[];SVF={};el.innerHTML='Loading servers…';if(!SVOPT.some(o=>o[0]==SVS))SVS='best';
+ const r=await api('servers',{place:p});if(n!=SVSEQ)return;if(r.error){el.textContent=r.error;return}SV=r.list;renderSV(p);loadFaces(p,n)}
+async function loadFaces(p,n){const want=svList(p).slice(0,40).flatMap(s=>s.tokens).filter(t=>!(t in SVF));if(!want.length)return;
+ const r=await api('faces',{tokens:want});if(n!=SVSEQ||r.error)return;want.forEach(t=>SVF[t]=r.faces[t]||'');renderSV(p)}
+function markBot(p,t){const u=SVF[t];if(!u)return;S.bacon=[...new Set([...(S.bacon||[]),faceKey(u)])];save({bacon:S.bacon},1);toast('Marked. Servers showing this avatar are hidden while the filter is on');renderSV(p)}
+function renderSV(p){const el=$('#sv');if(!el)return;const l=svList(p).slice(0,25);
+ el.innerHTML=l.length?'<table>'+l.map(s=>`<tr><td>${s.playing}/${s.max} <small style="display:inline">(${s.max-s.playing} open)</small></td><td>${s.ping??'?'} ms</td><td>${s.fps} fps</td><td>${s.tokens.map(t=>SVF[t]?`<img src="${esc(SVF[t])}" title="Mark as bacon/bot" style="width:30px;height:30px;border-radius:50%;cursor:pointer" onclick="markBot(${p},'${esc(t)}')">`:'').join('')} ${FR.filter(f=>f.job==s.id).map(f=>`<span class=badge style="background:var(--green)">${esc(f.display)}</span>`).join('')}</td><td style="text-align:right"><button class="btn sm" onclick="pl(${p},'${esc(s.id)}')">Join</button></td></tr>`).join('')+'</table>':'<small>No servers match. Try another sort or turn off the filter.</small>';
+ if(SV.length)loadFaces(p,SVSEQ)}
 function preset(k){const [bg,panel,accent,text,green]=PRESETS[k],t={bg,panel,accent,text};if(green)t.green=green;save({theme:t}).then(load)}
 const capiGet=()=>({capi:{url:$('#cau').value.trim(),method:$('#cam').value,headers:$('#cah').value,body:$('#cab').value,path:$('#cap').value.trim()}});
 async function capiSave(){await save(capiGet());DISC=[]}
@@ -2010,7 +2089,7 @@ async function buy(i){const x=CAT[i];if(!x)return;
   if(await ask(`Roblox rejected the purchase (${msg}).\nOpen the item page to buy it there instead?`,{ok:'Open page',title:'Could not buy here'}))open_(`https://www.roblox.com/${bun?'bundles':'catalog'}/${x.id}`);return}
  if(r.error&&!r.purchased)return toast(r.error,5000);
  toast(r.purchased?(bun?'Purchased! Press Wear on it, or find it in Avatar > Wardrobe > Bundles':'Purchased! Find it in Avatar > Wardrobe'):(msg||'Not purchased'),5000);
- api('me').then(u=>{if(u.robux!=null){S.user=u;const e=$('header .pill:not(#act)');e&&(e.textContent='R$ '+u.robux.toLocaleString())}})}
+ api('me').then(u=>{if(u.robux!=null){S.user=u;const e=$('#rbx');e&&(e.textContent='R$ '+u.robux.toLocaleString())}})}
 // ---- profile lookup
 let PCUR=null;
 const hsx=(u,b)=>rb(u,b).catch(()=>({error:'failed'}));
@@ -2118,7 +2197,7 @@ document.addEventListener('keydown',e=>{if(e.key=='Escape')closeCtx()});
 function gameMenu(e,p){const g=GM[p]||{place:p,name:nameOf(p)},isF=S.favs.some(f=>f.place==p),hd=hidSet().has(String(p));
  ctxMenu(e,[['▶ Play in Sober',()=>play(p,g.name||'',g.icon||'')],['ℹ Details',()=>openGame(p)],['🔒 Private servers…',()=>openGame(p,'priv')],'-',
   [isF?'★ Remove from favorites':'☆ Add to favorites',async()=>{await fav(g,!isF);toast(isF?'Removed from favorites':'Added to favorites')}],
-  [(S.later||[]).some(x=>x.place==p)?'🕒 Remove from Play later':'🕒 Play later',()=>laterToggle(g)],['🔀 Server hop',()=>hop(p)],
+  [(S.later||[]).some(x=>x.place==p)?'🕒 Remove from Play later':'🕒 Play later',()=>laterToggle(g)],['🔀 Server hop',()=>hop(p)],...FR.filter(f=>f.status==2&&String(f.place)==String(p)&&f.job).slice(0,5).map(f=>['👥 Join '+f.display,()=>joinFriend(f.id)]),
   hd?['👁 Show in recommendations again',()=>unhideGame(p)]:['🙈 Hide from recommendations',()=>hideGame(g)],'-',
   ['🔗 Copy link',()=>copy('https://www.roblox.com/games/'+p)]])}
 function drawDisc(){const el=$('#disc');if(!el||!Array.isArray(DISC))return;const h=hidSet();
@@ -2301,7 +2380,7 @@ async function laterToggle(g){if(!g||!g.place)return;const old=S.later||[],l=old
 const laterDel=p=>laterToggle({place:p});
 
 // ---- server hop: a different public server than your recent ones, with room, not empty, lowest ping first
-async function hop(p){toast('Looking for a fresh server…',4000);const [a,b]=await Promise.all([api('servers',{place:p,sort:'Desc'}),api('servers',{place:p,sort:'Asc'})]);
+async function hop(p){toast('Looking for a fresh server…',4000);const a=await api('servers',{place:p}),b={};
  const all=new Map();[...(a.list||[]),...(b.list||[])].forEach(s=>all.set(s.id,s));if(!all.size)return toast(a.error||b.error||'No public servers found');
  const seen=new Set(S.history.filter(x=>x.place==p&&x.job).slice(0,6).map(x=>x.job)),pool=[...all.values()].filter(s=>!seen.has(s.id));
  let c=pool.filter(s=>s.playing<s.max-1&&s.playing>=2);if(!c.length)c=pool.filter(s=>s.playing<s.max);if(!c.length)return toast('No other server with room right now');
@@ -2319,7 +2398,11 @@ async function doctor(b){b.disabled=true;const el=$('#docr');el.innerHTML='Check
  el.innerHTML=`<table>${r.map(x=>`<tr><td style="width:32px">${{ok:'✅',warn:'⚠️',bad:'❌'}[x.state]||'•'}</td><td><b>${esc(x.name)}</b><small style="margin:0">${esc(x.detail)}</small></td></tr>`).join('')}</table><button class="btn alt sm" style="margin-top:8px" onclick="docCopy()">Copy report</button>`}
 const docCopy=()=>copy(DOCR.map(x=>({ok:'OK',warn:'WARN',bad:'FAIL'}[x.state]||'?')+' - '+x.name+': '+x.detail).join('\n'));
 
-load().then(()=>{updPoll();setInterval(updPoll,60000);chatWatch();setInterval(chatWatch,45000);pollActive();setInterval(pollActive,5000);watch();setInterval(watch,30000)});
+async function setSober(k,v){const s0=await api('sober');if(s0&&s0.running){if(!await ask('Sober is running and can overwrite this change when it closes. Close Sober now and apply?',{ok:'Close Sober & apply',title:'Sober is running'}))return go('sober');await api('sober_kill',{});await new Promise(r=>setTimeout(r,1500))}
+ const r=await api('sober_set',{[k]:v});toast(r.error||'Saved - start Sober to apply',4000);go('sober')}
+async function robuxPoll(){if(!S.connected||!S.user||document.hidden)return;const r=await api('robux');if(r.error||r.robux==null)return;S.user.robux=r.robux;const e=$('#rbx');if(e)e.textContent='R$ '+r.robux.toLocaleString();else load()}
+setInterval(robuxPoll,30000);addEventListener('focus',robuxPoll);
+load().then(()=>{robuxPoll();updPoll();setInterval(updPoll,60000);chatWatch();setInterval(chatWatch,45000);pollActive();setInterval(pollActive,5000);watch();setInterval(watch,30000)});
 </script></body></html>"""
 
 def install_shortcut():
