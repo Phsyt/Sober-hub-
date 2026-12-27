@@ -13,7 +13,7 @@ Layout
     HTML      CSS, then one <script>; pages are functions in PAGES, post-render hooks in AFTER, `go(tab)` switches page
 
 Data and security model
-    - Hub data lives in ~/.config/sober-hub/data.json (mode 600). Sober's own config.json is edited in place.
+    - Hub data lives in ~/.config/sober-hub/data.json (mode 600), with saved copies of slow lists in cache_*.json beside it (also 600). Sober's own config.json is edited in place.
     - The server binds to 127.0.0.1 only and rejects requests whose Host/Origin is not local.
     - The .ROBLOSECURITY cookie is stored locally, attached only to *.roblox.com, and never exported or sent to the UI.
     - Third-party endpoints (Rolimons, a user-supplied recommendations API) never receive the cookie.
@@ -28,12 +28,22 @@ Login
     - Cookie: paste a .ROBLOSECURITY cookie.
 """
 import ast, base64, json, math, os, re, shlex, sys, shutil, subprocess, threading, time, urllib.parse, urllib.request, urllib.error, uuid, webbrowser
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from datetime import datetime, timezone
 
-VERSION = "5.8.0"   # bump this and push the file to GitHub to roll out an update
+VERSION = "5.8.1"   # bump this and push the file to GitHub to roll out an update
 WHATS_NEW = [   # shown in the "Sober Hub updated automatically!" popup after an update; edit this list for each release (keep each line under 200 characters)
+    "Friends show instantly from the last visit, then update in batches, starred friends first",
+    "Recommendations, servers, search, friend requests and the health check now appear as they arrive",
+    "Profiles, game pages, avatar, catalog and chats draw first and fill in pictures and details after",
+    "Join friend now checks only that friend, so it starts much sooner",
+    "The daily play limit now force-closes Sober until you turn it off or choose Remind later (Hub Settings > Healthy play)",
+    "New chat messages pop up as cards, like the friend-is-playing ones",
+    "What friends are playing now updates live, and slows down on its own if Roblox says there are too many requests",
+    "Fixed: Sober config values containing quote marks could be read wrongly",
+]
+V580 = [
     "Robux balance now refreshes every 30 seconds and when you come back to the window",
     "Join friend on the game page now loads fresh friend data, and is also in the game right-click menu",
     "New server finder: sort by 2-3 open slots, ping, fullest, emptiest or friends, with player faces",
@@ -54,8 +64,8 @@ ARGV = list(sys.argv)   # sys.argv[0] is overwritten later for the window class,
 D = os.path.expanduser("~/.config/sober-hub"); F = D + "/data.json"
 SC = os.path.expanduser("~/.var/app/org.vinegarhq.Sober/config/sober/config.json")
 APP = "org.vinegarhq.Sober"
-DEF = {"user": None, "favs": [], "history": [], "play": {}, "notes": {}, "css": "", "daily": {}, "pinned": [], "collections": {}, "hidden_games": [], "hidden_chat": {}, "privs": [], "upd_notice": None, "nicks": {}, "later": [], "bacon": [], "capi": {"url": "", "method": "GET", "headers": "", "body": "", "path": ""},
-       "opts": {"cmd": "flatpak run " + APP, "recs": "better", "hero": "hub", "notify": "pinned", "autoupd": "1", "nsound": "1", "nonline": "1", "ndesk": "1", "backhub": "1", "qon": "0", "qs": "23:00", "qe": "07:00", "brk": "0", "brkmin": "60", "lim": "0"},
+DEF = {"user": None, "favs": [], "history": [], "play": {}, "notes": {}, "css": "", "daily": {}, "pinned": [], "collections": {}, "hidden_games": [], "hidden_chat": {}, "privs": [], "upd_notice": None, "nicks": {}, "later": [], "bacon": [], "snooze": 0, "seen": {}, "capi": {"url": "", "method": "GET", "headers": "", "body": "", "path": ""},
+       "opts": {"cmd": "flatpak run " + APP, "recs": "better", "hero": "hub", "notify": "pinned", "autoupd": "1", "nsound": "1", "nonline": "1", "ndesk": "1", "backhub": "1", "qon": "0", "qs": "23:00", "qe": "07:00", "brk": "0", "brkmin": "60", "lim": "0", "chatpop": "1"},
        "theme": {"bg": "#1a1210", "panel": "#271a16", "accent": "#ff8a3d", "green": "#ff8a3d", "text": "#fff0e6", "radius": "8", "font": "system-ui", "tile": "150", "compact": "0"}}
 OLD_THEME = {"bg": "#18191d", "panel": "#232527", "accent": "#335fff", "green": "#00b06f", "text": "#f7f7f8"}   # the previous default (the "Roblox Dark" preset)
 lock = threading.Lock()
@@ -75,25 +85,17 @@ def _nload():
     try:
         for k, v in json.load(open(NF)).items(): NAMES.setdefault(int(k), (v[0], v[1]))
     except Exception: pass
+NLK = threading.Lock()
 def _nsave():
     try:
+        NLK.acquire()
         os.makedirs(D, mode=0o700, exist_ok=True); tmp = NF + ".tmp"
-        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f: json.dump({str(k): list(v) for k, v in NAMES.items()}, f)
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f: json.dump({str(k): list(v) for k, v in list(NAMES.items())}, f)
         os.replace(tmp, NF)
     except Exception: pass
+    finally:
+        if NLK.locked(): NLK.release()
 _nload()
-def names(fl, singles=40):
-    """The friends list can come back with blank names, so missing ones are resolved through the users API (cached, retried, saved to disk)."""
-    need = [f["id"] for f in fl if not (f.get("name") and f.get("displayName")) and f["id"] not in NAMES]
-    if need: resolve(need, singles)
-    out = {}
-    for f in fl:
-        n, dn = f.get("name") or "", f.get("displayName") or ""
-        if not (n and dn):
-            n2, d2 = NAMES.get(f["id"], ("", "")); n = n or n2; dn = dn or d2 or n
-        out[f["id"]] = (n or "User " + str(f["id"]), dn or n or "User " + str(f["id"]))
-    return out
-
 def load():
     """Read data.json. A corrupt file is copied to data.json.bak and replaced by defaults; missing keys get defaults."""
     try: d = json.load(open(F)) if os.path.exists(F) else {}
@@ -117,9 +119,50 @@ def store(d):
     with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f: json.dump(d, f, indent=1)
     os.replace(tmp, F)
 
+def cget(name):
+    """Last saved copy of a slow result (shown at once while a fresh one loads); None if there is none."""
+    try:
+        with open(f"{D}/cache_{name}.json") as f: return json.load(f)
+    except Exception: return None
+def cput(name, value):
+    try:
+        os.makedirs(D, mode=0o700, exist_ok=True); tmp = f"{D}/cache_{name}.{threading.get_ident()}.tmp"
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f: json.dump(value, f)
+        os.replace(tmp, f"{D}/cache_{name}.json")
+    except Exception: pass
+def cdel(name):
+    try: os.remove(f"{D}/cache_{name}.json")
+    except OSError: pass
+
+class Feed:
+    """One background load that any number of requests can follow; late joiners get the earlier events replayed."""
+    def __init__(s, gen):
+        s.ev, s.done, s.failed, s.t, s.cv = [], False, False, 0, threading.Condition()
+        threading.Thread(target=s._run, args=(gen,), daemon=True).start()
+    def _push(s, e):
+        with s.cv: s.ev.append(e); s.cv.notify_all()
+    def _run(s, gen):
+        try:
+            for e in gen: s._push(e)
+        except Exception as e: s.failed = True; s._push({"error": str(e)})
+        finally:
+            with s.cv: s.done = True; s.t = time.time(); s.cv.notify_all()
+    def __iter__(s):
+        i = 0
+        while True:
+            with s.cv:
+                while i >= len(s.ev) and not s.done: s.cv.wait(1)
+                new = s.ev[i:]
+                if not new and s.done: return
+            i += len(new)
+            yield from new
+
 class _NR(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *a, **k): return None   # a redirect could carry the cookie to another host, so none are followed
 OP = urllib.request.build_opener(_NR)
+
+class RateLimited(Exception):
+    def __init__(s, wait=0): super().__init__("Roblox is rate limiting requests, try again in a moment"); s.wait = wait
 
 def req(url, body=None, method=None, timeout=12, ref=None):
     """Call a JSON API and return the parsed body. The session cookie is attached only to *.roblox.com URLs; a 403 is retried once
@@ -140,6 +183,10 @@ def req(url, body=None, method=None, timeout=12, ref=None):
             if e.code == 403 and e.headers.get("x-csrf-token"): return go(e.headers["x-csrf-token"])
             raise
     except urllib.error.HTTPError as e:
+        if e.code == 429:
+            try: wait = int(e.headers.get("retry-after") or e.headers.get("x-ratelimit-reset") or 0)
+            except ValueError: wait = 0
+            raise RateLimited(wait)
         m = None
         try:
             j = json.loads(e.read()); er = j.get("errors")
@@ -193,25 +240,33 @@ def heal(places):
     return {"ok": True}
 
 def ginfo(pid):
-    """Details card for a place: resolves its universe, then game info, vote ratio and icon."""
+    """Details card for a place: resolves its universe, then game info, vote ratio and icon (those three at once)."""
     u = req(f"https://apis.roblox.com/universes/v1/places/{pid}/universe")["universeId"]
-    g = req(f"https://games.roblox.com/v1/games?universeIds={u}")["data"][0]
-    v = req(f"https://games.roblox.com/v1/games/votes?universeIds={u}")["data"][0]
+    with ThreadPoolExecutor(3) as ex:
+        fg = ex.submit(req, f"https://games.roblox.com/v1/games?universeIds={u}")
+        fv = ex.submit(req, f"https://games.roblox.com/v1/games/votes?universeIds={u}")
+        fi = ex.submit(thumbs, "games/icons", [u])
+        g, v, ic = fg.result()["data"][0], fv.result()["data"][0], fi.result()
     t = v["upVotes"] + v["downVotes"]
     return {"uid": u, "place": int(pid), "name": g["name"], "playing": g["playing"], "visits": g["visits"], "favs": g["favoritedCount"],
             "maxp": g["maxPlayers"], "creator": g["creator"]["name"], "updated": g["updated"][:10],
-            "like": round(v["upVotes"] / t * 100) if t else None, "desc": (g.get("description") or "")[:400],
-            "icon": thumbs("games/icons", [u]).get(u)}
+            "like": round(v["upVotes"] / t * 100) if t else None, "desc": (g.get("description") or "")[:400], "icon": ic.get(u)}
 
-def search(a):
-    """Omni-search for games -> up to 36 of {place, name, playing, uid, icon}."""
+def search_stream(a):
+    """Omni-search for games: yields up to 36 of {place, name, playing, uid} at once, then again with icons."""
     r = req(f"https://apis.roblox.com/search-api/omni-search?searchQuery={urllib.parse.quote(a['q'])}&sessionId={uuid.uuid4()}&pageType=all")
     out = [{"place": c["rootPlaceId"], "name": c.get("name"), "playing": c.get("playerCount", 0), "uid": c.get("universeId")}
            for g in r.get("searchResults", []) for c in g.get("contents", []) if c.get("rootPlaceId")][:36]
+    yield {"games": [dict(o) for o in out]}
     try:
         ic = thumbs("games/icons", [o["uid"] for o in out if o["uid"]])
         for o in out: o["icon"] = ic.get(o["uid"])
+        yield {"games": out}
     except Exception: pass
+
+def search(a):
+    out = []
+    for e in search_stream(a): out = e["games"]
     return out
 
 RM = {"t": 0, "games": []}     # Rolimons game list; a heavy endpoint, so it is cached for 15 minutes
@@ -261,19 +316,21 @@ def enrich(places):
                 e["votes"] = t; e["like"] = x["upVotes"] / t if t else None
     for p, u in pu.items(): UC[p] = {"uid": u, **info.get(u, {})}
 
-def better_recs():
+def better_recs_steps(early=True):
     """Built-in "better recommendations" from the Rolimons list.
 
     Sections: Picked for you (candidates ranked by genre match with your favourites/playtime/history, like ratio and a small
     popularity term), Trending now, Hidden gems (mid-size games with >=85% likes) and More <your top genre>. All ranking runs
     locally; nothing about you is sent to Rolimons. A game appears in only one section."""
-    if BR["d"] and time.time() - BR["t"] < 300: return BR["d"]
+    if BR["d"] and time.time() - BR["t"] < 300: yield BR["d"]; return
     d = load(); hid = {str(x) for x in d["hidden_games"]}
     def pi(x):
         try: return int(x)
         except Exception: return None
     gl = sorted((g for g in rolimons() if str(g["place"]) not in hid and g["playing"] >= 30), key=lambda g: -g["playing"])
     top = gl[:40]; mid = [g for g in gl[40:] if 150 <= g["playing"] <= 6000][:120]
+    if early and top:   # something to look at while likes and genres are fetched
+        yield [{"name": "🔥 Trending now", "games": [{"place": g["place"], "name": g["name"], "icon": g["icon"], "playing": g["playing"], "like": None} for g in top[:18]]}]
     w = {}   # place -> taste weight: favourites count 3, playtime up to 5, recent launches 1 each
     for e in d["favs"]:
         p = pi(e.get("place"))
@@ -316,6 +373,11 @@ def better_recs():
         add(f"🎯 More {tg}", sorted((g for g in top + mid if (UC.get(g["place"]) or {}).get("genre") == tg and g["place"] not in taste), key=lambda g: -g["playing"]))
     if not out: raise Exception("no recommendations")
     BR.update(t=time.time(), d=out)
+    yield out
+
+def better_recs():
+    out = []
+    for out in better_recs_steps(False): pass
     return out
 
 CR = {"t": 0, "d": None}       # custom API cache (60 s)
@@ -413,54 +475,102 @@ def discover(a):
         except Exception: pass     # community API down -> fall back to Roblox's own
     return roblox_discover(a)
 
-def roblox_discover(a):
-    """Roblox's own Discover sorts (the 'normal' recommendations)."""
+def roblox_steps():
+    """Roblox's own Discover sorts, fetched side by side and handed out in their normal order as they are ready."""
     sid, base, out = str(uuid.uuid4()), "https://apis.roblox.com/explore-api/v1/", []
-    for s in req(base + f"get-sorts?sessionId={sid}&device=computer&country=all").get("sorts", [])[:10]:
+    def one(s):
         try:
             gs = req(base + f"get-sort-content?sessionId={sid}&sortId={s['sortId']}&device=computer&country=all").get("games", [])[:18]
-            if not gs: continue
+            if not gs: return None
             ic = thumbs("games/icons", [g["universeId"] for g in gs])
-            out.append({"name": s.get("sortDisplayName", "Games"), "games": [
+            return {"name": s.get("sortDisplayName", "Games"), "games": [
                 {"place": g["rootPlaceId"], "name": g["name"], "icon": ic.get(g["universeId"]), "playing": g.get("playerCount", 0),
-                 "like": round(g["totalUpVotes"] / (g["totalUpVotes"] + g["totalDownVotes"]) * 100) if g.get("totalUpVotes") else None} for g in gs]})
-        except Exception: continue
+                 "like": round(g["totalUpVotes"] / (g["totalUpVotes"] + g["totalDownVotes"]) * 100) if g.get("totalUpVotes") else None} for g in gs]}
+        except Exception: return None
+    sorts = req(base + f"get-sorts?sessionId={sid}&device=computer&country=all").get("sorts", [])[:10]
+    with ThreadPoolExecutor(5) as ex:
+        for sec in ex.map(one, sorts):
+            if sec: out.append(sec); yield list(out)
+
+def roblox_discover(a):
+    out = []
+    for out in roblox_steps(): pass
     return out
+
+def discover_stream(a):
+    """Saved sections from last time first (marked cached), then fresh ones as they are built."""
+    mode = (load().get("opts") or {}).get("recs", "better")
+    old = cget("discover")
+    have = bool(old and old.get("mode") == mode and old.get("sections"))
+    if have: yield {"sections": old["sections"], "cached": True}
+    out, ok = None, False
+    if mode == "custom":
+        try: out, ok = custom_recs(), True; yield {"sections": out}
+        except Exception: pass
+    if not ok and mode in ("better", "custom"):
+        try:
+            for out in better_recs_steps(not have): yield {"sections": out}
+            ok = True
+        except Exception: pass
+    if not ok:
+        for out in roblox_steps():
+            if not have: yield {"sections": out}
+        if out: yield {"sections": out}
+    if out: cput("discover", {"mode": mode, "sections": out})
 
 def _srv_page(place, sort="Desc", cursor="", limit=100):
     r = req(f"https://games.roblox.com/v1/games/{int(place)}/servers/Public?sortOrder={sort}&excludeFullGames=true&limit={limit}" + (f"&cursor={urllib.parse.quote(cursor)}" if cursor else ""))
     return [{"id": s["id"], "playing": s.get("playing", 0), "max": s.get("maxPlayers", 0), "ping": s.get("ping"), "fps": round(s.get("fps") or 0),
              "tokens": (s.get("playerTokens") or [])[:5]} for s in r.get("data", [])], r.get("nextPageCursor")
 
+def servers_stream(a):
+    """Public servers, one page at a time: the fullest page and the emptiest page are asked for together, then two more full pages."""
+    p, seen, err, cur, more = a["place"], set(), None, "", False
+    def new(l):
+        fresh = [x for x in l if x["id"] not in seen]
+        seen.update(x["id"] for x in fresh)
+        return fresh
+    with ThreadPoolExecutor(2) as ex:
+        first = {ex.submit(_srv_page, p, "Desc"): "Desc", ex.submit(_srv_page, p, "Asc"): "Asc"}
+        for f in as_completed(first):
+            try:
+                l, c = f.result()
+                if first[f] == "Desc": cur = c
+                l = new(l)
+                if l: yield {"list": l}
+            except Exception as e: err = str(e)
+    for _ in range(2):
+        if not cur: break
+        try: l, cur = _srv_page(p, "Desc", cur)
+        except Exception as e: err = str(e); break
+        l = new(l)
+        if l: yield {"list": l}
+    if not seen and err: raise Exception(err)
+
 def servers(a):
-    """Up to 3 pages of public servers (fullest first, plus one page of emptiest), for the server finder."""
-    out, cur, err = {}, "", None
-    try:
-        for _ in range(3):
-            l, cur = _srv_page(a["place"], "Desc", cur)
-            out.update({x["id"]: x for x in l})
-            if not cur: break
-        if cur: out.update({x["id"]: x for x in _srv_page(a["place"], "Asc")[0]})
-    except Exception as e: err = str(e)
-    if not out and err: raise Exception(err)
-    return {"list": list(out.values())}
+    return {"list": [x for e in servers_stream(a) for x in e["list"]]}
+
+def faces_stream(a):
+    """Headshots for anonymous player tokens (Roblox gives no names for them), batch by batch."""
+    items = [{"requestId": t, "token": t, "type": "AvatarHeadShot", "targetId": 0, "size": "48x48", "format": "Png"} for t in a["tokens"][:500]]
+    def one(c):
+        try: return {x["requestId"]: x["imageUrl"] for x in req("https://thumbnails.roblox.com/v1/batch", c).get("data", []) if x.get("imageUrl")}
+        except Exception: return {}
+    with ThreadPoolExecutor(4) as ex:
+        for f in as_completed([ex.submit(one, c) for c in chunks(items, 100)]): yield {"faces": f.result()}
 
 def faces(a):
-    """Headshots for anonymous player tokens. Roblox gives no names for them."""
-    items = [{"requestId": t, "token": t, "type": "AvatarHeadShot", "targetId": 0, "size": "48x48", "format": "Png"} for t in a["tokens"][:500]]
     out = {}
-    for c in chunks(items, 100):
-        try: r = req("https://thumbnails.roblox.com/v1/batch", c)
-        except Exception: break
-        out.update({x["requestId"]: x["imageUrl"] for x in r.get("data", []) if x.get("imageUrl")})
+    for e in faces_stream(a): out.update(e["faces"])
     return {"faces": out}
 
 def fill_user(i, name, display):
     """Build and store the hub user record (profile, friend count, Robux when logged in)."""
-    u = {"id": i, "name": name, "display": display,
-         "avatar": thumbs("users/avatar-headshot", [i]).get(i),
-         "friends": req(f"https://friends.roblox.com/v1/users/{i}/friends/count")["count"],
-         "created": req(f"https://users.roblox.com/v1/users/{i}").get("created", "")[:10]}
+    with ThreadPoolExecutor(3) as ex:
+        fa = ex.submit(thumbs, "users/avatar-headshot", [i])
+        fc = ex.submit(req, f"https://friends.roblox.com/v1/users/{i}/friends/count")
+        fu = ex.submit(req, f"https://users.roblox.com/v1/users/{i}")
+        u = {"id": i, "name": name, "display": display, "avatar": fa.result().get(i), "friends": fc.result()["count"], "created": fu.result().get("created", "")[:10]}
     try: u["robux"] = req(f"https://economy.roblox.com/v1/users/{i}/currency")["robux"]
     except Exception:
         old = load().get("user") or {}
@@ -630,30 +740,37 @@ def _upd_loop():
 def disconnect(a):
     """Forget the stored cookie and user."""
     with lock: d = load(); d.pop("cookie", None); d["user"] = None; store(d)
+    FEEDS.clear(); AVA.clear(); cdel("friends"); cdel("continue")
     return {"ok": True}
 
-def all_friends(uid):
-    """Every friend: the plain list first, then the paged 'find' endpoint fills in anything missing (accounts with hundreds of friends)."""
-    seen, out = set(), []
-    def add(x):
-        i = x.get("id") or x.get("userId")
-        if i and i not in seen: seen.add(i); out.append({"id": i, "name": x.get("name") or "", "displayName": x.get("displayName") or ""})
-    try:
-        for x in req(f"https://friends.roblox.com/v1/users/{uid}/friends")["data"]: add(x)
-    except Exception: pass
-    try: total = req(f"https://friends.roblox.com/v1/users/{uid}/friends/count")["count"]
-    except Exception: total = 0
-    if len(out) < total or not out:
+def friend_pages(uid):
+    """Every friend, in pieces: the plain list first, then the paged 'find' endpoint for anything missing (accounts with hundreds of friends).
+    The last item is (None, complete)."""
+    seen = set()
+    def add(rows):
+        out = []
+        for x in rows:
+            i = x.get("id") or x.get("userId")
+            if i and i not in seen: seen.add(i); out.append({"id": i, "name": x.get("name") or "", "displayName": x.get("displayName") or ""})
+        return out
+    with ThreadPoolExecutor(1) as ex:
+        ft = ex.submit(req, f"https://friends.roblox.com/v1/users/{uid}/friends/count")
+        try: l = add(req(f"https://friends.roblox.com/v1/users/{uid}/friends")["data"])
+        except Exception: l = []
+        if l: yield l, False
+        try: total = ft.result()["count"]
+        except Exception: total = 0
+    if len(seen) < total or not seen:
         cur = ""
         for _ in range(60):
             try: r = req(f"https://friends.roblox.com/v1/users/{uid}/friends/find?limit=50&userSort=1" + (f"&cursor={urllib.parse.quote(cur)}" if cur else ""))
             except Exception: break
-            for x in r.get("PageItems") or r.get("pageItems") or r.get("data") or []: add(x)
+            l = add(r.get("PageItems") or r.get("pageItems") or r.get("data") or [])
+            if l: yield l, False
             cur = r.get("NextCursor") or r.get("nextCursor") or r.get("nextPageCursor")
             if not cur: break
-    if not out: raise Exception("Could not load your friends list")
-    return out
-
+    if not seen: raise Exception("Could not load your friends list")
+    yield None, len(seen) >= total
 
 # ---- last online cache: remembers when each friend was last seen online, and the game they were in (only learns while the hub is open)
 LS = {}; LS_EV = []; LS_META = {}; LSF = D + "/lastseen.json"; LSL = threading.Lock(); LS_SAVED = [0.0]
@@ -719,6 +836,9 @@ def ls_clear(_a):
     return {"ok": True}
 
 PRES = {}; PRES_KEEP = 180   # friend id -> (time, last presence Roblox really gave us); used for up to 3 minutes when a poll fails
+COOL = {"until": 0, "wait": 0}   # after Roblox says "too many requests", presence is left alone for a while (doubling each time)
+def cooling(): return max(0, COOL["until"] - time.time())
+
 def pres_chunk(c):
     """Presence for one batch of friend ids. Roblox sometimes errors, rate-limits or answers 'everyone offline' for a whole batch, which made every
     friend look offline. Retry with a short wait; an empty answer, or one that turns people we saw online within the last 90 s all offline,
@@ -726,50 +846,152 @@ def pres_chunk(c):
     now = time.time()
     was_on = [i for i in c if PRES.get(i) and now - PRES[i][0] <= 90 and (PRES[i][1].get("userPresenceType") or 0) > 0]
     for n in range(3):
+        if cooling(): return None
         try:
             ps = req("https://presence.roblox.com/v1/presence/users", {"userIds": c}).get("userPresences") or []
             got = {p.get("userId"): p for p in ps}
-            if got and not (len(was_on) >= 2 and not any((got.get(i) or {}).get("userPresenceType") for i in was_on)): return ps
+            if got and not (len(was_on) >= 2 and not any((got.get(i) or {}).get("userPresenceType") for i in was_on)):
+                COOL["wait"] = 0
+                return ps
+        except RateLimited as e:   # retrying straight away would only make it worse
+            COOL["wait"] = min(300, max(e.wait, COOL["wait"] * 2, 30)); COOL["until"] = time.time() + COOL["wait"]
+            return None
         except Exception: pass
         if n < 2: time.sleep(0.5 * (n + 1))
     return None
 
-def friends(a):
-    """EVERY friend (no cap). Presence is requested 50 at a time and avatars 100 at a time, in parallel."""
+FEEDS = {}; FEEDL = threading.Lock()   # user id -> the friends load in progress (or just finished)
+AVA = {}; AVA_KEEP = 3600                 # friend id -> (time, headshot url)
+
+def _friends_gen(uid):
+    """Yields {"friends": [...]} batches: the saved copy, then starred friends, then whoever was online last time, then everyone else."""
+    pin = list(load().get("pinned") or []); pins = set(pin)
+    saved = cget("friends") or {}
+    old = {r["id"]: r for r in saved.get("list", [])} if saved.get("uid") == uid else {}
+    order = lambda r: (r["id"] not in pins, {2: 0, 1: 1, 3: 2}.get(r.get("status"), 3))
+    if old:
+        recent = time.time() - saved.get("t", 0) <= 60
+        yield {"cached": True, "friends": [r if recent else {**r, "stale": True, "job": None} for r in sorted(old.values(), key=order)]}
+        for i, r in old.items():
+            if r.get("avatar") and i not in AVA: AVA[i] = (saved.get("t", 0), r["avatar"])
+            if r.get("name") and not r["name"].startswith("User "): NAMES.setdefault(i, (r["name"], r.get("real") or r.get("display") or r["name"]))
+    fl, pr, out = [], {}, {}
+    def rank(i):
+        if i in pins: return 0
+        return 1 if (old.get(i) or {}).get("status", 0) > 0 else 2
+    def rec(f):
+        i = f["id"]; n, d = NAMES.get(i, ("", ""))
+        n = f.get("name") or n; d = f.get("displayName") or d or n
+        now = time.time()
+        p = pr.get(i) or (PRES[i][1] if i in PRES and now - PRES[i][0] <= PRES_KEEP else {})
+        r = LS.get(i) or {}
+        return {"id": i, "name": n or "User " + str(i), "display": d or n or "User " + str(i), "avatar": (AVA.get(i) or (0, (old.get(i) or {}).get("avatar")))[1],
+                "status": p.get("userPresenceType", 0), "place": p.get("rootPlaceId"), "job": p.get("gameId"), "universe": p.get("universeId"), "where": p.get("lastLocation"),
+                "seen": r.get("t") or 0, "sing": bool(r.get("ing")), "sgame": r.get("g") or "", "splace": r.get("p"), "gt": r.get("gt") or 0}
+    def emit(batch):
+        for f in batch: out[f["id"]] = rec(f)
+        return {"friends": [dict(out[f["id"]]) for f in batch]}
+    with ThreadPoolExecutor(5) as ex, ThreadPoolExecutor(10) as sub:
+        def work(batch):
+            ids = [f["id"] for f in batch]
+            fp = sub.submit(pres_chunk, ids)
+            want = [i for i in ids if i not in AVA or time.time() - AVA[i][0] > AVA_KEEP]
+            fa = sub.submit(thumbs, "users/avatar-headshot", want) if want else None
+            need = [f["id"] for f in batch if not (f["name"] and f["displayName"])]
+            fn = sub.submit(resolve, need, 0) if need else None
+            for p in fp.result() or []: pr[p["userId"]] = p; PRES[p["userId"]] = (time.time(), p)
+            try:
+                for i, url in (fa.result() if fa else {}).items():
+                    if url: AVA[i] = (time.time(), url)
+            except Exception: pass
+            if fn: fn.result()
+            return batch
+        pending, complete = set(), False
+        stubs = [{"id": i, "name": "", "displayName": ""} for i in pin if i not in old]
+        for c in chunks(stubs, 50): yield emit(work(c))   # starred friends with nothing saved yet: don't wait for the whole list
+        for page, done in friend_pages(uid):
+            if page is None: complete = done; break
+            fl += page
+            page.sort(key=lambda f: (rank(f["id"]), {2: 0, 1: 1, 3: 2}.get((old.get(f["id"]) or {}).get("status"), 3)))
+            starred = [f for f in page if f["id"] in pins and f["id"] not in out]
+            rest = [f for f in page if f["id"] not in pins]
+            if starred:   # starred friends are always the first thing to arrive
+                for c in chunks(starred, 50): yield emit(work(c))
+            pending |= {ex.submit(work, c) for c in chunks(rest, 50)}
+            for f in [f for f in pending if f.done()]: pending.discard(f); yield emit(f.result())
+        for f in as_completed(pending): yield emit(f.result())
+    nm = {f["id"]: (rec(f)["name"], rec(f)["display"]) for f in fl}
+    lastseen_update(fl, pr, nm)   # once, with only presence that really arrived
+    later = [f for f in fl if rec(f) != out.get(f["id"])]
+    last = emit(later); last.update(done=True, complete=complete, ids=[f["id"] for f in fl])
+    # names Roblox did not return in a batch are looked up one by one, online and starred friends first, without holding up the list
+    miss = sorted((f for f in fl if out[f["id"]]["name"].startswith("User ")), key=lambda f: (f["id"] not in pins, not out[f["id"]]["status"]))[:100]
+    def keep():   # not if the account was disconnected while this was loading
+        mine = {f["id"] for f in fl}
+        if (load().get("user") or {}).get("id") == uid: cput("friends", {"uid": uid, "t": time.time(), "list": [r for r in out.values() if r["id"] in mine]})
+    keep()   # saved before "done" goes out, so it is there as soon as anyone has the finished list
+    yield last
+    for c in chunks(miss, 10):
+        resolve([f["id"] for f in c], 10)
+        yield {**emit(c), "done": True}
+    if miss: keep()
+
+def _nicked(rows):
+    """A nickname replaces the display name everywhere in the hub; the real one is kept as "real"."""
+    nk = load().get("nicks") or {}; res = []
+    for o in rows:
+        o = dict(o); n = nk.get(str(o["id"]))
+        if n: o["real"], o["display"], o["nick"] = o["display"], n, True
+        res.append(o)
+    return res
+
+def friends_stream(a):
     u = load()["user"]
     if not u: raise Exception("Not connected")
-    fl = all_friends(u["id"])
-    ids = [f["id"] for f in fl]
-    def pres(c):
-        return pres_chunk(c)
-    def ava(c):
-        try: return thumbs("users/avatar-headshot", c)
-        except Exception: return {}
-    with ThreadPoolExecutor(4) as ex:
-        pr = {p["userId"]: p for ps in ex.map(pres, chunks(ids, 50)) for p in (ps or [])}
-        av = {k: v for m in ex.map(ava, chunks(ids, 100)) for k, v in m.items()}
-    pin = set(load().get("pinned") or [])
-    prio = [f for f in fl if pr.get(f["id"], {}).get("userPresenceType", 0) in (1, 2, 3) or f["id"] in pin]
-    nm = names(prio, 300)   # online, in-game and pinned friends first: full retries + single lookups, so they never show as "User 123"
-    nm.update(names([f for f in fl if f["id"] not in nm]))
-    lastseen_update(fl, pr, nm)   # only presence that really arrived (never the remembered fallback below)
-    now = time.time()
-    for i, p in pr.items(): PRES[i] = (now, p)
-    show = dict(pr)
-    for i in ids:   # a batch Roblox failed to answer (or answered as "everyone offline" right after people were online): show what we saw a moment ago, not "offline"
-        if i not in show and PRES.get(i) and now - PRES[i][0] <= PRES_KEEP: show[i] = PRES[i][1]
-    out = []
-    for f in fl:
-        p = show.get(f["id"], {}); r = LS.get(f["id"]) or {}
-        out.append({"id": f["id"], "name": nm[f["id"]][0], "display": nm[f["id"]][1], "avatar": av.get(f["id"]),
-                    "status": p.get("userPresenceType", 0), "place": p.get("rootPlaceId"), "job": p.get("gameId"), "universe": p.get("universeId"), "where": p.get("lastLocation"),
-                    "seen": r.get("t") or 0, "sing": bool(r.get("ing")), "sgame": r.get("g") or "", "splace": r.get("p"), "gt": r.get("gt") or 0})
-    nk = load().get("nicks") or {}
-    for o in out:   # a nickname replaces the display name everywhere in the hub; the real one is kept as "real"
-        n = nk.get(str(o["id"]))
-        if n: o["real"], o["display"], o["nick"] = o["display"], n, True
-    out.sort(key=lambda x: {2: 0, 1: 1, 3: 2, 0: 3}.get(x["status"], 3))
-    return out
+    with FEEDL:
+        f = FEEDS.get(u["id"])
+        if not f or (f.done and (f.failed or time.time() - f.t > 8)):   # everyone asking at the same time shares one load
+            f = FEEDS[u["id"]] = Feed(_friends_gen(u["id"]))
+    for e in f:
+        yield {**e, "friends": _nicked(e["friends"])} if "friends" in e else e
+        if a.get("quick") and e.get("done"): return
+
+def friends(a):
+    """EVERY friend (no cap), as one list: used where only a finished, fresh answer will do (notifications)."""
+    got = {}
+    for e in friends_stream({"quick": 1}):
+        if e.get("error"): raise Exception(e["error"])
+        if e.get("cached"): continue
+        for r in e.get("friends", []): got[r["id"]] = r
+    return sorted(got.values(), key=lambda x: {2: 0, 1: 1, 3: 2, 0: 3}.get(x["status"], 3))
+
+LIVE = {"uid": None, "t": 0, "all": 0, "res": None}; LIVEL = threading.Lock()
+def presence(_a):
+    """What friends are playing right now, without reloading the friends list. Online and starred friends are asked about on every call,
+    offline ones once a minute, one batch of 50 at a time, so a few hundred friends cost only a handful of requests a minute."""
+    u = load().get("user")
+    if not u or not load().get("cookie"): return {"friends": []}
+    with LIVEL:
+        now = time.time()
+        if cooling(): return {"friends": [], "limited": round(cooling())}
+        if LIVE["uid"] == u["id"] and LIVE["res"] and now - LIVE["t"] < 8: return LIVE["res"]
+        saved = cget("friends") or {}
+        if saved.get("uid") != u["id"]: return {"friends": []}
+        rows = saved.get("list", []); pins = set(load().get("pinned") or [])
+        everyone = LIVE["uid"] != u["id"] or now - LIVE["all"] >= 60
+        def status(r): return (PRES[r["id"]][1].get("userPresenceType", 0) if r["id"] in PRES else r.get("status", 0))
+        want = [r for r in rows if everyone or r["id"] in pins or status(r)]
+        pr = {}
+        for c in chunks([r["id"] for r in want], 50):
+            for p in pres_chunk(c) or []: pr[p["userId"]] = p; PRES[p["userId"]] = (time.time(), p)
+        nm = {r["id"]: (r["name"], (load().get("nicks") or {}).get(str(r["id"])) or r["display"]) for r in want}
+        lastseen_update([{"id": r["id"]} for r in want], pr, nm)
+        res = {"friends": [{"id": i, "status": p.get("userPresenceType", 0), "place": p.get("rootPlaceId"), "job": p.get("gameId"),
+                            "universe": p.get("universeId"), "where": p.get("lastLocation")} for i, p in pr.items()]}
+        if cooling(): res["limited"] = round(cooling())
+        LIVE.update(uid=u["id"], t=time.time(), res=res)
+        if everyone: LIVE["all"] = now
+        return res
 
 def resolve(ids, singles=300):
     """id -> (username, display name). Cached, batched 100 at a time with retries; single lookups as a last resort."""
@@ -791,30 +1013,38 @@ def resolve(ids, singles=300):
     if need: _nsave()
     return {i: NAMES.get(i) for i in ids}
 
-def frequests(a):
-    """EVERY pending friend request (follows the pagination cursor until the end)."""
-    out, cur, lim = [], "", 100
+def frequests_stream(a):
+    """EVERY pending friend request, one page at a time (follows the pagination cursor until the end)."""
+    cur, lim, got = "", 100, False
     for _ in range(300):
         url = f"https://friends.roblox.com/v1/my/friends/requests?sortOrder=Desc&limit={lim}" + (f"&cursor={urllib.parse.quote(cur)}" if cur else "")
         try: r = req(url)
         except Exception:
-            if lim == 100 and not out: lim = 25; continue   # some accounts only accept the smaller page size
+            if lim == 100 and not got: lim = 25; continue   # some accounts only accept the smaller page size
             raise
-        out += r.get("data", []); cur = r.get("nextPageCursor")
+        page = r.get("data", []); got = got or bool(page)
+        ids = [(x.get("friendRequest") or {}).get("senderId") or x.get("id") or x.get("userId") for x in page]
+        real = [i for i in ids if i]
+        with ThreadPoolExecutor(2) as ex:
+            fn = ex.submit(resolve, real, 20)
+            def ava():
+                for _t in range(2):
+                    try: return thumbs("users/avatar-headshot", real)
+                    except Exception: time.sleep(0.5)
+                return {}
+            fa = ex.submit(ava)
+            nm, av = fn.result(), fa.result()
+        res = []
+        for i, x in zip(ids, page):
+            n, d = nm.get(i) or ("", "")
+            n = n or x.get("name") or "User " + str(i); d = d or x.get("displayName") or n
+            res.append({"id": i, "name": n, "display": d, "avatar": av.get(i), "mutual": len(x.get("mutualFriendsList") or [])})
+        if res: yield {"requests": res}
+        cur = r.get("nextPageCursor")
         if not cur: break
-    ids = [(x.get("friendRequest") or {}).get("senderId") or x.get("id") or x.get("userId") for x in out]
-    nm = resolve([i for i in ids if i])
-    av = {}
-    for c in chunks([i for i in ids if i], 100):
-        for attempt in range(2):
-            try: av.update(thumbs("users/avatar-headshot", c)); break
-            except Exception: time.sleep(0.5)
-    res = []
-    for i, x in zip(ids, out):
-        n, d = nm.get(i) or ("", "")
-        n = n or x.get("name") or "User " + str(i); d = d or x.get("displayName") or n
-        res.append({"id": i, "name": n, "display": d, "avatar": av.get(i), "mutual": len(x.get("mutualFriendsList") or [])})
-    return res
+
+def frequests(a):
+    return [x for e in frequests_stream(a) for x in e["requests"]]
 
 def col_enter():
     """Turn on Sober's close_on_leave while a hub-launched game runs, so leaving the game lands back in the hub, not on Sober's home screen."""
@@ -894,7 +1124,10 @@ def track(place, t0, p, name, col=False):
     with lock:
         d = load(); e = d["play"].setdefault(str(place), {"secs": 0, "launches": 0, "last": 0, "longest": 0})
         e["secs"] += s; e["longest"] = max(e.get("longest", 0), s)
-        k = time.strftime("%Y-%m-%d"); d["daily"][k] = d["daily"].get(k, 0) + s
+        midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        k = time.strftime("%Y-%m-%d"); d["daily"][k] = d["daily"].get(k, 0) + min(s, time.time() - midnight)
+        if t0 < midnight:   # a session that ran past midnight: the earlier part belongs to the day before
+            y = time.strftime("%Y-%m-%d", time.localtime(midnight - 1)); d["daily"][y] = d["daily"].get(y, 0) + midnight - t0
         for old in sorted(d["daily"])[:-400]: d["daily"].pop(old, None)
         store(d)
 
@@ -921,9 +1154,67 @@ def sober_running():
     try: return bool(shutil.which("flatpak")) and APP in _run(["flatpak", "ps", "--columns=application"]).stdout
     except Exception: return False
 
+# ---- daily limit: enforced here, not in the page, so a hidden or minimised window can't miss it
+SNOOZE_SECS = 15 * 60
+LIM = {"kills": 0, "warned": False}
+
+def limit_state(d=None):
+    """Where today's limit stands. "left" is the seconds until Sober is closed (None when there is no limit)."""
+    d = d or load()
+    try: lim = int(d["opts"].get("lim") or 0) * 60
+    except ValueError: lim = 0
+    now = time.time(); day = time.strftime("%Y-%m-%d")
+    midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    tracked = d["daily"].get(day, 0) + sum(max(0, now - max(v["t0"], midnight)) for v in list(ACTIVE.values()))
+    seen = d.get("seen") or {}
+    used = max(tracked, seen.get("secs", 0) if seen.get("day") == day else 0)
+    snooze = max(0, (d.get("snooze") or 0) - now)
+    left = max(lim - used, snooze, 0) if lim > 0 else None
+    return {"lim": lim, "used": round(used), "snooze": round(snooze), "left": None if left is None else round(left), "blocked": left == 0}
+
+def limit_tick(dt):
+    """Run every few seconds: count the time Sober is open (however it was started) and force-close it once the limit is used up."""
+    if str(load()["opts"].get("lim") or "0") == "0" or not sober_running(): LIM["warned"] = False; return
+    day = time.strftime("%Y-%m-%d")
+    with lock:
+        d = load(); seen = d.get("seen") or {}
+        if seen.get("day") != day: seen = {"day": day, "secs": d["daily"].get(day, 0)}
+        seen["secs"] += min(max(dt, 0), 15)   # capped, so time asleep is not counted
+        d["seen"] = seen; store(d)
+    st = limit_state()
+    if st["blocked"]:
+        _run(["flatpak", "kill", APP]); LIM["kills"] += 1; LIM["warned"] = False
+        dnotify({"title": "Daily play limit reached", "body": "Sober was closed. Choose Remind later or turn off the limit in Sober Hub."})
+        focus_hub()
+    elif st["left"] <= 60:
+        if not LIM["warned"]: dnotify({"title": "Sober closes in 1 minute", "body": "Your daily limit is nearly used up. Choose Remind later in Sober Hub."})
+        LIM["warned"] = True
+    else: LIM["warned"] = False
+
+def _limit_loop():
+    last = time.time()
+    while True:
+        time.sleep(5); now = time.time()
+        try: limit_tick(now - last)
+        except Exception: pass
+        last = now
+
+def limit(_a): return {**limit_state(), "kills": LIM["kills"], "warn": LIM["warned"]}
+
+def limit_snooze(_a):
+    with lock: d = load(); d["snooze"] = time.time() + SNOOZE_SECS; store(d)
+    LIM["warned"] = False
+    return limit(_a)
+
+def limit_off(_a):
+    with lock: d = load(); d["opts"]["lim"] = "0"; d["snooze"] = 0; store(d)
+    LIM["warned"] = False
+    return {"ok": True}
+
 def launch(a):
     """Start Sober, optionally straight into a place / server / private-server link code, and record it in history and playtime stats."""
     place, job, code = a.get("place"), a.get("job"), a.get("code")
+    if limit_state()["blocked"]: raise Exception("Daily play limit reached. Choose Remind later or turn it off to play.")
     if place:   # Sober can only run one game at a time
         if ACTIVE: raise Exception("A game is already running (" + sorted(ACTIVE.values(), key=lambda v: v["t0"])[0]["name"] + "). Leave it or close Sober first.")
         if sober_running(): raise Exception("Sober is already running. Leave the game or close Sober (Sober Settings > Stop Sober) before launching another one.")
@@ -977,7 +1268,7 @@ def _jsonc(t):
         if s:
             out.append(c)
             if e: e = False
-            elif c == "": e = True
+            elif c == "\\": e = True
             elif c == '"': s = False
         elif c == '"': s = True; out.append(c)
         elif c == "/" and t[i + 1:i + 2] == "/":
@@ -1030,15 +1321,17 @@ def cfg_repair():
 
 def sober(_):
     """Sober's install state, version, whether it is running, and its parsed config."""
-    inst = bool(shutil.which("flatpak")) and _run(["flatpak", "info", APP]).returncode == 0
-    ver, running = "", False
-    if inst:
-        for line in _run(["flatpak", "info", APP]).stdout.splitlines():
+    ver, running, inst = "", False, False
+    if shutil.which("flatpak"):
+        with ThreadPoolExecutor(2) as ex:
+            fi, fr = ex.submit(_run, ["flatpak", "info", APP]), ex.submit(sober_running)
+            info, running = fi.result(), fr.result()
+        inst = info.returncode == 0
+        for line in info.stdout.splitlines():
             if line.strip().startswith("Version:"): ver = line.split(":", 1)[1].strip()
-        running = sober_running()
-    return {"installed": inst, "version": ver, "running": running, "cfg": cfg_read()[0], "path": SC}
+    return {"installed": inst, "version": ver, "running": inst and running, "cfg": cfg_read()[0], "path": SC}
 
-def doctor(_a):
+def doctor_stream(_a):
     """Hub health check -> [{name, state: ok|warn|bad, detail}]. Network checks run in parallel; the cookie only ever goes to roblox.com."""
     def row(name, state, detail): return {"name": name, "state": state, "detail": detail}
     def hub():
@@ -1076,11 +1369,15 @@ def doctor(_a):
         if not load().get("cookie"): return row("Roblox account", "warn", "Not connected. Friends, Chats and Avatar need Hub Login")
         try: return row("Roblox account", "ok", "Session is valid, logged in as " + str(req("https://users.roblox.com/v1/users/authenticated").get("name", "?")))
         except Exception as e: return row("Roblox account", "bad", f"{e}. Reconnect in Hub Login")
-    with ThreadPoolExecutor(4) as ex:
-        fr, fs = ex.submit(net, "Roblox connection", "https://users.roblox.com/v1/users/1"), ex.submit(net, "GitHub (updates)", REPO_RAW)
-        fa = ex.submit(acct)
-        rows = [hub(), data(), *sob(), *tools(), fr.result(), fa.result(), fs.result()]
-    return rows
+    with ThreadPoolExecutor(6) as ex:
+        jobs = [ex.submit(lambda: [hub()]), ex.submit(lambda: [data()]), ex.submit(sob), ex.submit(tools),
+                ex.submit(lambda: [net("Roblox connection", "https://users.roblox.com/v1/users/1")]),
+                ex.submit(lambda: [acct()]), ex.submit(lambda: [net("GitHub (updates)", REPO_RAW)])]
+        order = {j: n for n, j in enumerate(jobs)}
+        for j in as_completed(jobs): yield {"at": order[j], "rows": j.result()}
+
+def doctor(a):
+    return [r for e in sorted(doctor_stream(a), key=lambda e: e["at"]) for r in e["rows"]]
 
 def sober_set(a):
     """Merge settings into Sober's config.json: `fflags` is merged, `fflag_del` removes flags, any other key is set directly. Sober reads the file at startup, so it must be restarted."""
@@ -1125,6 +1422,7 @@ def save(a):
             if k in ("theme", "opts", "notes"): d[k].update(v)
             else: d[k] = v
         if "opts" in a or "capi" in a: BR["t"] = 0; CR["t"] = 0
+        if "capi" in a or "recs" in (a.get("opts") or {}): cdel("discover")
         store(d)
     return {"ok": True}
 
@@ -1137,7 +1435,7 @@ def clear(a):
 
 def imp(a):
     """Restore a backup. The cookie is never imported and the current custom-API headers (which may hold a key) are kept."""
-    for k in ("cookie", "upd_notice", "version", "connected", "changelog"): a["data"].pop(k, None)
+    for k in ("cookie", "upd_notice", "version", "connected", "changelog", "snooze", "seen"): a["data"].pop(k, None)
     if isinstance(a["data"].get("capi"), dict): a["data"]["capi"]["headers"] = (load().get("capi") or {}).get("headers", "")
     with lock: store({**load(), **a["data"]})
     return {"ok": True}
@@ -1145,7 +1443,7 @@ def imp(a):
 def state(_):
     """Everything the UI needs, minus the cookie itself (only a `connected` flag is exposed)."""
     d = load(); c = bool(d.pop("cookie", None)); d["connected"] = c; d["version"] = VERSION
-    d["changelog"] = [{"v": VERSION, "notes": WHATS_NEW}, {"v": "5.7.0", "notes": CHANGELOG_OLD}]; return d
+    d["changelog"] = [{"v": VERSION, "notes": WHATS_NEW}, {"v": "5.8.0", "notes": V580}, {"v": "5.7.0", "notes": CHANGELOG_OLD}]; return d
 
 def rbx(a):
     """Generic proxy to Roblox APIs for the UI. Only https://*.roblox.com is allowed."""
@@ -1153,7 +1451,9 @@ def rbx(a):
     if not url.startswith("https://") or not (urllib.parse.urlparse(url).hostname or "").endswith(".roblox.com"): raise Exception("blocked")
     m = (a.get("method") or "GET").upper(); b = a.get("body")
     if m != "GET" and b is None: b = {}
-    return req(url, b, m)
+    r = req(url, b, m)
+    if m != "GET" and urllib.parse.urlparse(url).hostname == "friends.roblox.com": FEEDS.clear(); cdel("friends")   # the list just changed
+    return r
 
 def me(a):
     u = load()["user"]; return fill_user(u["id"], u["name"], u["display"])
@@ -1190,6 +1490,14 @@ def lastplayed(a):
     gs.sort(key=lambda g: order.get(g["id"], 99))
     ic = thumbs("games/icons", ids)
     return {"games": [{"place": g["rootPlaceId"], "name": g["name"], "icon": ic.get(g["id"]), "playing": g["playing"]} for g in gs]}
+
+def lastplayed_stream(a):
+    u = (load().get("user") or {}).get("id")
+    old = cget("continue")
+    if old and old.get("uid") == u: yield {"games": old["games"], "cached": True}
+    r = lastplayed(a)
+    if r.get("games"): cput("continue", {"uid": u, "games": r["games"]})
+    yield r
 
 def open_url(a):
     u = a["url"]; h = urllib.parse.urlparse(u).hostname or ""
@@ -1382,13 +1690,16 @@ def mods_dir(_a):
     os.makedirs(OVL, exist_ok=True)
     subprocess.Popen(["xdg-open", OVL], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); return {"ok": True}
 
-R = {"state": state, "lastplayed": lastplayed, "open": open_url, "rbx": rbx, "me": me, "game": lambda a: ginfo(a["place"]), "search": search, "servers": servers, "faces": faces, "robux": robux,
+R = {"presence": presence, "limit": limit, "limit_snooze": limit_snooze, "limit_off": limit_off, "state": state, "lastplayed": lastplayed, "open": open_url, "rbx": rbx, "me": me, "game": lambda a: ginfo(a["place"]), "search": search, "servers": servers, "faces": faces, "robux": robux,
      "user": user, "connect": connect, "ql_start": ql_start, "ql_poll": ql_poll, "ql_cancel": ql_cancel,
      "upd_status": upd_status, "upd_check": upd_check, "upd_ack": upd_ack, "upd_restart": upd_restart, "disconnect": disconnect, "friends": friends, "frequests": frequests, "discover": discover, "capi_test": capi_test, "launch": launch,
      "active": active, "dnotify": dnotify, "focus": lambda a: {"ok": focus_hub()}, "heal": lambda a: heal(a["places"]), "hist_del": hist_del, "sober": sober, "sober_set": sober_set, "sober_update": sober_update,
      "sober_kill": sober_kill, "doctor": doctor, "sober_dir": sober_dir, "save": save, "clear": clear, "import": imp,
      "mods_list": mods_list, "mods_preset": mods_preset, "mods_font": mods_font, "mods_put": mods_put, "mods_del": mods_del, "mods_dir": mods_dir,
      "lastseen": lastseen, "lsevents": lsevents, "ls_clear": ls_clear}
+# Served at /api/stream/<name>: one JSON object per line, each sent as soon as it is ready.
+STREAMS = {"friends": friends_stream, "frequests": frequests_stream, "discover": discover_stream, "servers": servers_stream, "faces": faces_stream,
+           "search": search_stream, "doctor": doctor_stream, "lastplayed": lastplayed_stream}
 
 class H(BaseHTTPRequestHandler):
     """Serves the UI at /, local images at /local and JSON routes at /api/<name> (GET: query string, POST: JSON body)."""
@@ -1416,7 +1727,17 @@ class H(BaseHTTPRequestHandler):
     def do_POST(s):
         if not s.ok(): return s.send_error(403)
         s.route(s.path, json.loads(s.rfile.read(int(s.headers.get("Content-Length", 0))) or "{}"))
+    def stream(s, fn, a):
+        s.send_response(200); s.send_header("Content-Type", "application/x-ndjson"); s.send_header("Cache-Control", "no-store"); s.end_headers()
+        def put(e): s.wfile.write(json.dumps(e).encode() + b"\n"); s.wfile.flush()
+        try:
+            try:
+                for e in fn(a): put(e)
+            except OSError: raise
+            except Exception as e: put({"error": str(e)})
+        except OSError: pass   # the page stopped listening
     def route(s, p, a):
+        if p.startswith("/api/stream/") and p[12:] in STREAMS: return s.stream(STREAMS[p[12:]], a)
         try: s.out(R[p[5:]](a))
         except Exception as e: s.out({"error": str(e)})
 
@@ -1442,7 +1763,7 @@ h2{margin:0 0 14px}h3{margin:22px 0 10px}
 small{color:var(--muted);display:block;margin-top:3px}.grid{display:grid;grid-template-columns:repeat(auto-fill,var(--tile));gap:14px}
 .fr{width:84px;flex:none;text-align:center;cursor:pointer}.fr .ava{position:relative;width:72px;margin:auto}.fr img{width:72px;height:72px;border-radius:50%;background:#ffffff0d}
 .fr b{font-size:13px;display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.fr small{font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.dot{position:absolute;right:0;bottom:2px;width:17px;height:17px;border-radius:50%;border:3px solid var(--bg)}.s0{display:none}.s1{background:#3b8cff}.s2{background:var(--green)}.s3{background:#f68802}
+.stale{opacity:.5}.dot{position:absolute;right:0;bottom:2px;width:17px;height:17px;border-radius:50%;border:3px solid var(--bg)}.s0{display:none}.s1{background:#3b8cff}.s2{background:var(--green)}.s3{background:#f68802}
 .btn{background:var(--accent);color:#fff;border:0;padding:9px 18px;border-radius:var(--radius);cursor:pointer;font:600 14px var(--font);margin:3px 4px 3px 0}
 .btn:hover{filter:brightness(1.15)}.btn.alt{background:#ffffff14;color:var(--text)}.btn.play{background:var(--green);padding:11px 34px;font-size:16px}.btn.sm{padding:5px 12px;font-size:13px}
 input,textarea,select{background:#0005;color:var(--text);border:1px solid #ffffff1f;border-radius:var(--radius);padding:9px;font:inherit}
@@ -1544,13 +1865,37 @@ async function load(){S=await api('state');apply();
  $('header').innerHTML=`<span class=logo>🧊 Sober Hub</span><input id=ts placeholder="Search games, paste a link or ID… (Ctrl+K)" onkeydown="if(event.key=='Enter'){const l=parseLink(this.value);if(l)openGame(l.place);else{pendingQ=this.value;go('games')}}"><span class=sp></span>${actHTML()}${S.user&&S.user.robux!=null?`<span class=pill id=rbx>R$ ${S.user.robux.toLocaleString()}</span>`:''}${S.user?`<img src="${esc(S.user.avatar)}" style="width:32px;height:32px;border-radius:50%;cursor:pointer" onclick="go('account')">`:`<span class=pill style="cursor:pointer" onclick="go('account')">Connect</span>`}`;
  $('nav').innerHTML=Object.entries(TABS).map(([k,v])=>`<a data-t=${k} class="${k==tab?'on':''}" onclick="go('${k}')">${v}</a>`).join('')+`<a class=so onclick="openSober()">🚀 Open Sober</a>`;
  badge();
- if(tab!='game'){$('#main').innerHTML=await PAGES[tab]();AFTER[tab]&&AFTER[tab]()}}
+ friendsReset(S.connected&&S.user?S.user.id:null);
+ if(tab!='game'){const n=++NAV,t=tab;if(t!=SHOWN&&(t=='sober'||t=='tweaks'))$('#main').innerHTML=`<h2>${TABS[t]}</h2><div class=card>Loading…</div>`;
+  const h=await PAGES[t]();if(n!=NAV)return;$('#main').innerHTML=h;SHOWN=t;AFTER[t]&&AFTER[t]()}}
+let NAV=0,SHOWN='';
 const go=t=>{if(t=='shop'){open_('https://www.roblox.com/catalog');return}tab=t;load()};
-const openSober=()=>api('launch',{}).then(r=>toast(r.error||'Opening Sober…'));
+const openSober=()=>api('launch',{}).then(r=>/play limit/i.test(r.error||'')?limitBox():toast(r.error||'Opening Sober…'));
 const save=async(p,q)=>{await api('save',p);S=await api('state');apply();if(!q)toast('Saved')};
 async function badge(){if(!S.connected)return;const r=await rb('https://friends.roblox.com/v1/user/friend-requests/count'),n=r&&r.count,a=document.querySelector('nav a[data-t=friends]');if(a&&n)a.innerHTML=TABS.friends+` <span class=badge>${n}</span>`;
  const m=await rb(CHAT+'get-conversation-metadata'),u=m&&m.global_unread_count,c=document.querySelector('nav a[data-t=chat]');if(c&&u)c.innerHTML=TABS.chat+` <span class=badge>${u}</span>`}
-async function chatWatch(){if(!S.connected)return;const m=await rb(CHAT+'get-conversation-metadata'),n=m&&m.global_unread_message_count;if(n==null)return;if(CUN>=0&&n>CUN&&tab!='chat')notify('New Roblox message',n-CUN+' unread — open Chats');CUN=n}
+// New chat messages pop up as the same kind of card. The first check only remembers what is already there.
+let CSEEN=null,CSEENU=null,CSINCE=0,CBUSY=false;
+const openChat=id=>{CID=id;CLAST='';go('chat')};
+async function chatWatch(){if(!S.connected||!S.user||CBUSY)return;CBUSY=true;try{
+ const uid=S.user.id;if(CSEENU!==uid){CSEEN=null;CSEENU=uid;CSINCE=Date.now()}
+ const r=await rb(CHAT+'get-user-conversations?include_user_data=true&pageSize=30');if(r.error||!S.user||S.user.id!==uid)return;
+ const first=!CSEEN,seen=CSEEN||(CSEEN=new Map()),hc=hcSet(),fresh=[];
+ for(const c of r.conversations||[]){const p=c.preview_message||(c.messages||[])[0];if(!p)continue;const key=p.id||p.created_at+'|'+p.content,old=seen.get(c.id);seen.set(c.id,key);
+  if(first||old===key||p.sender_user_id==uid||!c.unread_message_count)continue;
+  if(old===undefined&&!(Date.parse(p.created_at)>=CSINCE))continue;
+  if(hc.has(String(p.sender_user_id)))continue;
+  if(tab=='chat'&&CID==c.id&&document.hasFocus()&&!document.hidden)continue;
+  fresh.push([c,p])}
+ if(fresh.length){badge();if(S.opts.chatpop!='0'&&!inQuiet())for(const[c,p]of fresh.slice(0,4))await chatNote(c,p)}
+ }finally{CBUSY=false}}
+async function chatNote(c,p){const who=p.sender_user_id,u=(c.user_data||{})[who]||{},group=c.type!='one_to_one',f=FR.find(x=>x.id==who),
+  name=(f&&f.display)||u.combined_name||u.display_name||u.name||'Someone',title=group?cvName(c):name,body=(group?name+': ':'')+String(p.content||'sent a message').slice(0,120);
+ if(who&&!TH['users/avatar-headshot:'+who])await lazyTh('users/avatar-headshot','userIds',[who]);
+ const av=(f&&f.avatar)||TH['users/avatar-headshot:'+who]||'';
+ if(S.opts.nsound!='0')chime(false);
+ ncard({cls:'online',avatar:av,title,text:esc(body),sub:'New message · click to reply',btn:'💬 Reply',act:()=>openChat(c.id),open:()=>openChat(c.id)});
+ await ndesk(title,body,av)}
 function notify(t,b){toast(b?t+' — '+b:t,6000);try{if('Notification' in window&&Notification.permission=='granted')new Notification(t,{body:b||''})}catch(e){}}
 let NG={};
 async function gIcon(p){if(!p)return'';if(NG[p]!==undefined)return NG[p];NG[p]='';try{const r=await rb(`https://thumbnails.roblox.com/v1/places/gameicons?placeIds=${p}&returnPolicy=PlaceHolder&size=150x150&format=Png`);NG[p]=(r.data&&r.data[0]&&r.data[0].imageUrl)||''}catch(e){}return NG[p]}
@@ -1563,44 +1908,67 @@ const EVK={play:'started playing',online:'came online',offline:'went offline'};
 async function evDraw(){const el=$('#fev');if(!el)return;const r=await api('lsevents');if(!$('#fev'))return;const l=Array.isArray(r)?r:[];
  el.innerHTML=`<h3>Recent activity <button class="btn alt sm" onclick="evClear()">Clear</button></h3><div class=card>${l.length?`<table>${l.slice(0,40).map(e=>`<tr><td><b>${esc(e.n)}</b> ${EVK[e.k]||esc(e.k)}${e.k=='play'&&e.g?' <i>'+esc(e.g)+'</i>':e.k=='offline'&&e.g?' (was playing <i>'+esc(e.g)+'</i>)':''}</td><td style="text-align:right;white-space:nowrap"><small style="margin:0" title="${esc(new Date(e.t*1000).toLocaleString())}">${agoS(e.t)}</small></td></tr>`).join('')}</table>`:'<small>Nothing yet. Sober Hub logs friend activity while it is open.</small>'}</div>`}
 async function evClear(){if(!await ask('Clear the activity log and every saved last-online time? They build up again while Sober Hub is open.',{ok:'Clear',danger:1,title:'Clear friend activity'}))return;await api('ls_clear',{});toast('Cleared');go('friends')}
+function ncard({cls,avatar,icon,dot,title,text,sub,img,btn,act,open,ms=9000}){
+ let host=$('#nts');if(!host){host=document.createElement('div');host.id='nts';document.body.appendChild(host)}
+ while(host.children.length>=4)host.firstChild.remove();
+ const el=document.createElement('div');el.className='nt '+cls;el.style.setProperty('--d',ms/1000+'s');
+ el.innerHTML=`<div class=ntav>${icon?`<div style="font-size:34px;text-align:center">${icon}</div>`:`<img src="${esc(avatar||'')}">`}${dot!=null?`<span class="dot s${dot}"></span>`:''}</div><div class=ntx><b>${esc(title)}</b><span>${text}</span><small>${esc(sub)}</small></div>${img?`<img class=ntg src="${esc(img)}">`:''}<div class=nta>${btn?`<button class="btn sm" data-j>${esc(btn)}</button>`:''}<button class="btn alt sm" data-x>✕</button></div><i class=ntbar></i>`;
+ const close=()=>{el.classList.add('out');setTimeout(()=>el.remove(),320)};
+ el.onclick=e=>{if(e.target.closest('[data-x]'))return close();if(e.target.closest('[data-j]')){act&&act();return close()}open&&open();close()};
+ host.appendChild(el);setTimeout(close,ms)}
+// desktop alert, only when the hub is not in front
+async function ndesk(title,body,icon){if((S.opts||{}).ndesk=='0'||!(document.hidden||!document.hasFocus()))return;const r=await api('dnotify',{title,body,icon:icon||''});
+ if(!r.ok){try{if('Notification' in window&&Notification.permission=='granted')new Notification(title,{body,icon:icon||undefined})}catch(e){}}}
 // Immersive friend notification: animated card (avatar, game icon, Join), a chime, and a real desktop notification when the hub is not in front.
 async function fnote(f,kind){
  const o=S.opts||{},play=kind=='play',gi=play?await gIcon(f.place):'',gname=f.where||'a game';
  if(o.nsound!='0')chime(play);
- let host=$('#nts');if(!host){host=document.createElement('div');host.id='nts';document.body.appendChild(host)}
- while(host.children.length>=4)host.firstChild.remove();
- const el=document.createElement('div');el.className='nt '+(play?'play':'online');
- el.innerHTML=`<div class=ntav><img src="${esc(f.avatar||'')}"><span class="dot s${f.status}"></span></div><div class=ntx><b>${esc(f.display)}</b><span>${play?'is playing <i>'+esc(gname)+'</i>':'just came online'}</span><small>${play?'Click to view · Join to hop in':'Click to view profile'}</small></div>${gi?`<img class=ntg src="${esc(gi)}">`:''}<div class=nta>${play&&f.place?'<button class="btn sm" data-j>▶ Join</button>':''}<button class="btn alt sm" data-x>✕</button></div><i class=ntbar></i>`;
- const close=()=>{el.classList.add('out');setTimeout(()=>el.remove(),320)};
- el.onclick=e=>{if(e.target.closest('[data-x]'))return close();if(e.target.closest('[data-j]')){joinFriend(f.id);return close()}showFriend(f.id);close()};
- host.appendChild(el);setTimeout(close,9000);
- if(o.ndesk!='0'&&(document.hidden||!document.hasFocus())){
-  const title=play?f.display+' is playing':f.display+' came online',body=play?gname:'',r=await api('dnotify',{title,body,icon:f.avatar||''});
-  if(!r.ok){try{if('Notification' in window&&Notification.permission=='granted')new Notification(title,{body,icon:f.avatar||undefined})}catch(e){}}}}
+ ncard({cls:play?'play':'online',avatar:f.avatar,dot:f.status,title:f.display,text:play?'is playing <i>'+esc(gname)+'</i>':'just came online',sub:play?'Click to view · Join to hop in':'Click to view profile',img:gi,
+  btn:play&&f.place?'▶ Join':'',act:()=>joinFriend(f.id),open:()=>showFriend(f.id)});
+ await ndesk(play?f.display+' is playing':f.display+' came online',play?gname:'',f.avatar)}
 const ntest=()=>{const u=S.user||{};fnote({id:u.id||0,display:'Test Friend',avatar:u.avatar||'',status:2,place:null,where:'Notifications work!'},'play')};
 const setOpt=(k,v)=>save({opts:{[k]:v}},1);
 let HADACT=false;
-async function pollActive(){const r=await api('active');ACT=Array.isArray(r)?r:[];breakCheck();const e=$('#act');if(e)e.outerHTML=actHTML();
+async function pollActive(){const r=await api('active');ACT=Array.isArray(r)?r:[];breakCheck();limitPoll();const e=$('#act');if(e)e.outerHTML=actHTML();
  if(HADACT&&!ACT.length){try{window.focus()}catch(x){}api('focus',{});toast('Welcome back to Sober Hub',4000);load()}HADACT=ACT.length>0}
 function setTitle(l){const n=l.filter(f=>f.status==2).length;document.title=(n?`(${n}) `:'')+'Sober Hub'}
-async function watch(){if(!S.connected||!S.opts)return;const l=await api('friends');if(!Array.isArray(l)||!l.length)return;setTitle(l);if(S.opts.notify=='off'){PREV=null;return}
- const pn=new Set(S.pinned||[]),mode=S.opts.notify,np={};l.forEach(f=>np[f.id]={s:f.status,p:f.place});
- // presence sometimes fails for a whole batch and everybody looks offline: ignore that poll instead of announcing a flood of "came online"
- if(PREV){const was=Object.values(PREV).filter(x=>x.s>0).length,now=l.filter(f=>f.status>0).length;if(was>3&&now==0)return}
- if(PREV&&!inQuiet())for(const f of l){const o=PREV[f.id];if(!o)continue;if(mode=='pinned'&&!pn.has(f.id))continue;
-  if(f.status==2&&(o.s!=2||o.p!=f.place))await fnote(f,'play');
-  else if(f.status==1&&o.s==0&&S.opts.nonline!='0')await fnote(f,'online')}
- PREV=np}
-const tile=(g,sub)=>(GM[g.place]=g,`<div class=tile onclick="openGame(${g.place})" oncontextmenu="gameMenu(event,${g.place})"><img loading=lazy src="${esc(g.icon||'')}" onerror="this.style.opacity=.2"><b>${esc(g.name||g.place)}</b><small>${sub||''}</small></div>`);
+// Live friend status: the whole list is reloaded only every 5 minutes; in between just "who is playing what" is asked for.
+let FULLT=0,WBUSY=false,WLAST=0;
+const fullFriends=(age=120000)=>{if(FRP)return FRP;if(Date.now()-FULLT<(FDONE?age:60000))return Promise.resolve();return streamFriends()};
+function applyLive(rows){let changed=false;const now=Date.now()/1000;
+ for(const p of rows){const f=FM.get(p.id);if(!f)continue;
+  if(f.stale||['status','place','job','where'].some(k=>(f[k]??null)!==(p[k]??null))){const n={...f,...p,stale:false};
+   if(p.status>0){n.seen=now;n.sing=p.status==2;if(n.sing&&p.where)n.sgame=p.where}else if(f.status>0)n.seen=now;
+   FM.set(p.id,n);changed=true}}
+ if(changed){setFriends([...FM.values()]);paintSoon();tab=='friends'&&evDraw()}}
+async function watch(){if(!S.connected||!S.opts||WBUSY)return;if(document.hidden&&Date.now()-WLAST<28000)return;WBUSY=true;WLAST=Date.now();
+ try{const uid=FUID;
+  if(FRP||!FDONE||Date.now()-FULLT>=300000)await fullFriends(300000);
+  else{const r=await api('presence');if(uid!==FUID||r.error)return;applyLive(r.friends||[])}
+  if(uid!==FUID||!FDONE||!FR.length)return;
+  const l=FR.filter(f=>!f.stale);setTitle(l);if(S.opts.notify=='off'){PREV=null;return}
+  const pn=new Set(S.pinned||[]),mode=S.opts.notify,np={...(PREV||{})};l.forEach(f=>np[f.id]={s:f.status,p:f.place});
+  // presence sometimes fails for a whole batch and everybody looks offline: ignore that check instead of announcing a flood of "came online"
+  if(PREV){const was=Object.values(PREV).filter(x=>x.s>0).length,now=l.filter(f=>f.status>0).length;if(was>3&&now==0)return}
+  const old=PREV;PREV=np;
+  if(old&&!inQuiet())for(const f of l){const o=old[f.id];if(!o)continue;if(mode=='pinned'&&!pn.has(f.id))continue;
+   if(f.status==2&&(o.s!=2||o.p!=f.place))await fnote(f,'play');
+   else if(f.status==1&&o.s==0&&S.opts.nonline!='0')await fnote(f,'online')}
+ }finally{WBUSY=false}}
+const tile=(g,sub,now)=>(GM[g.place]=g,`<div class=tile onclick="openGame(${g.place})" oncontextmenu="gameMenu(event,${g.place})"><img ${now?'fetchpriority=high':'loading=lazy'} decoding=async src="${esc(g.icon||'')}" onerror="this.style.opacity=.2"><b>${esc(g.name||g.place)}</b><small>${sub||''}</small></div>`);
 const dtile=g=>tile(g,`${g.like!=null?'👍 '+g.like+'% · ':''}👤 ${(g.playing||0).toLocaleString()}`);
 function setFriends(l){const pn=new Set(S.pinned||[]);l.sort((a,b)=>(pn.has(b.id)-pn.has(a.id))||((ORD[a.status]??3)-(ORD[b.status]??3)));FR=l;setTitle(l);return l}
-const frs=l=>l.map(f=>`<div class=fr onclick="showFriend(${f.id})" oncontextmenu="friendMenu(event,${f.id})"><div class=ava><img src="${esc(f.avatar||'')}"><span class="dot s${f.status}"></span></div><b>${(S.pinned||[]).includes(f.id)?'⭐ ':''}${esc(f.display)}</b><small>${f.status==2?esc(f.where||'In game'):f.status==1?'Online':f.status==0&&f.seen?esc(agoS(f.seen)):''}</small></div>`).join('')||'<small>No friends found</small>';
+const frs=l=>l.map(f=>`<div class="fr${f.stale?' stale':''}" onclick="showFriend(${f.id})" oncontextmenu="friendMenu(event,${f.id})"><div class=ava><img loading=lazy decoding=async src="${esc(f.avatar||'')}"><span class="dot s${f.status}"></span></div><b>${(S.pinned||[]).includes(f.id)?'⭐ ':''}${esc(f.display)}</b><small>${f.stale?'updating…':f.status==2?esc(f.where||'In game'):f.status==1?'Online':f.status==0&&f.seen?esc(agoS(f.seen)):''}</small></div>`).join('')||'<small>No friends found</small>';
 async function play(place,name,icon,job,code){let r=await api('launch',{place,name,icon,job,code});
  if(r.error&&/already running/i.test(r.error)&&await ask('Sober is already running. Close it and join?',{ok:'Close & join',title:'Sober is running'})){await api('sober_kill',{});await new Promise(z=>setTimeout(z,2000));r=await api('launch',{place,name,icon,job,code})}
+ if(/play limit/i.test(r.error||''))return limitBox();
  if(!r.error&&(S.later||[]).some(x=>x.place==place))save({later:S.later.filter(x=>x.place!=place)},1);toast(r.error?r.error:'Launching in Sober…',r.error?7000:0);setTimeout(load,900);setTimeout(pollActive,2500)}
 function pl(place,job,code){const g=cur&&cur.place==place?cur:(S.favs.find(f=>f.place==place)||S.history.find(f=>f.place==place)||{});play(place,g.name||'',g.icon||'',job||null,code||null)}
-async function joinFriend(id){const l=await api('friends');if(Array.isArray(l))setFriends(l);const f=FR.find(x=>x.id==id);if(!f)return toast('Could not load that friend');
- if(f.status==2&&f.place&&!f.job)return toast('Roblox is hiding their server (their join privacy settings)',6000);if(f.status==2&&f.place){play(f.place,f.where||'',null,f.job)}else toast(f.status==2?'Game not joinable':'Friend is not in a game')}
+async function joinFriend(id){const f=FR.find(x=>x.id==id);toast('Finding their server…');
+ const r=await rb('https://presence.roblox.com/v1/presence/users',{userIds:[id]}),p=(r.userPresences||[])[0];if(!p)return toast(r.error||'Could not load that friend');
+ if(p.userPresenceType!=2)return toast('Friend is not in a game');if(!p.rootPlaceId)return toast('Game not joinable');
+ if(!p.gameId)return toast('Roblox is hiding their server (their join privacy settings)',6000);
+ play(p.rootPlaceId,p.lastLocation||(f&&f.where)||'',null,p.gameId)}
 function heroHTML(g,label){LP=g;const l=lastSrv(g.place),p2=S.play[g.place];
  return `<div class="card hero"><div class=row style="gap:16px"><img src="${esc(g.icon||'')}" onerror="this.style.opacity=.2"><div style="flex:1;min-width:200px"><small>${esc(label)}</small><h2 style="margin:0">${esc(g.name||g.place)}</h2><small>${g.playing!=null?'👤 '+g.playing.toLocaleString()+' playing now · ':''}${p2?fmt(p2.secs)+' played via Sober Hub':'Not played via Sober Hub yet'}</small></div><button class="btn play" onclick="play(LP.place,LP.name,LP.icon)">▶ Play in Sober</button>${l?`<button class="btn alt" onclick="pl(${g.place},'${esc(l.job||'')}','${esc(l.code||'')}')">↩ Last server</button>`:''}<button class="btn alt" onclick="openGame(${g.place})">Details</button></div></div>`}
 const contHTML=()=>{const h=hist(),seen=new Set(h.map(x=>String(x.place))),ex=RC.filter(g=>!seen.has(String(g.place))&&!hidSet().has(String(g.place)));
@@ -1608,7 +1976,7 @@ const contHTML=()=>{const h=hist(),seen=new Set(h.map(x=>String(x.place))),ex=RC
 function refreshHome(){const hd=$('#hero');if(!hd)return;const h=hist(),useR=RC[0]&&(S.opts.hero=='roblox'||!h.length);
  hd.innerHTML=useR?heroHTML(RC[0],'Jump back in · first in your Roblox Continue list'):h[0]?heroHTML(h[0],'Jump back in · last launched from Sober Hub · '+ago(h[0].ts)):'';const c=$('#cont');c&&(c.innerHTML=contHTML())}
 async function healMissing(){const need=[...S.history.slice(0,60),...S.favs].filter(x=>(!x.icon||!x.name||x.name==String(x.place))&&!HEALED.has(x.place)).map(x=>x.place);if(!need.length)return;
- need.forEach(p=>HEALED.add(p));await api('heal',{places:[...new Set(need)].slice(0,100)});S=await api('state');if(tab=='home'){refreshHome();const f=$('#fav');f&&(f.innerHTML=S.favs.map(g=>tile(g)).join(''))}}
+ need.forEach(p=>HEALED.add(p));await api('heal',{places:[...new Set(need)].slice(0,100)});S=await api('state');if(tab=='home'){refreshHome();const f=$('#fav');f&&(f.innerHTML=S.favs.map(g=>tile(g,'',1)).join(''))}}
 // Page registry: PAGES[tab]() returns the page's HTML, then AFTER[tab]() (below) fills in anything that loads asynchronously.
 const PAGES={
 home(){const h=hist(),lj=h[0]&&lastSrv(h[0].place),pl0=Object.values(S.play),tot=pl0.reduce((a,b)=>a+b.secs,0);
@@ -1616,10 +1984,10 @@ home(){const h=hist(),lj=h[0]&&lastSrv(h[0].place),pl0=Object.values(S.play),tot
  <div class=card><span class=stat><b>${fmt(todaySecs())}</b>today</span><span class=stat><b>${fmt(tot)}</b>total</span><span class=stat><b>${pl0.reduce((a,b)=>a+b.launches,0)}</b>launches</span><span class=stat><b>${S.favs.length}</b>favorites</span><span class=stat><b id=fo>${S.connected?'…':'—'}</b>friends in game</span></div>
  ${S.connected?'<h3 style="margin-top:0">Friends</h3><div id=fr class=rs>Loading…</div>':`<div class=card>🔗 <b>Connect your Roblox account</b> to see friends, who's in-game, join them, and your Robux. <button class=btn onclick="go('home');go('account')">Connect</button></div>`}
   <div class=row>${lj?`<button class="btn alt" onclick="pl(${lj.place},'${esc(lj.job||'')}','${esc(lj.code||'')}')">↩ Rejoin last server</button><button class="btn alt" onclick="hop(${lj.place})">🔀 Hop to a new server</button>`:''}${S.favs.length?`<button class="btn alt" onclick="rnd()">🎲 Random favorite</button>`:''}<button class="btn alt" onclick="cmdk()">⌨ Quick jump (Ctrl+K)</button></div>
- <div id=cont></div>${(S.later||[]).length?`<h3>🕒 Play later</h3><div class=rs>${S.later.map(g=>tile(g)).join('')}</div>`:''}${S.favs.length?`<h3>Favorites</h3><div id=fav class=rs>${S.favs.map(g=>tile(g)).join('')}</div>`:''}<div id=disc><small>Loading recommendations…</small></div>`},
+ <div id=cont></div>${(S.later||[]).length?`<h3>🕒 Play later</h3><div class=rs>${S.later.map(g=>tile(g)).join('')}</div>`:''}${S.favs.length?`<h3>Favorites</h3><div id=fav class=rs>${S.favs.map(g=>tile(g,'',1)).join('')}</div>`:''}<div id=disc><small>Loading recommendations…</small></div>`},
 friends(){return S.connected?`<h2>Friends <small id=fsum style="display:inline"></small></h2>
  <small style="margin:0 0 10px">You can only add trusted friends from <a style="cursor:pointer;color:var(--accent)" onclick="open_('https://www.roblox.com/users/friends#!/friend-requests')">https://www.roblox.com/users/friends#!/friend-requests</a></small>
- <div class=row><input id=fq value="${esc(FQ)}" placeholder="Filter friends or games…" style="flex:1;min-width:200px" oninput="FQ=this.value;renderFriends()"><select onchange="FSORT=this.value;renderFriends()"><option value=status ${FSORT=='status'?'selected':''}>Sort: status</option><option value=name ${FSORT=='name'?'selected':''}>Sort: name</option></select><button class="btn alt" onclick="go('friends')">↻ Refresh</button></div>
+ <div class=row><input id=fq value="${esc(FQ)}" placeholder="Filter friends or games…" style="flex:1;min-width:200px" oninput="FQ=this.value;renderFriends()"><select onchange="FSORT=this.value;renderFriends()"><option value=status ${FSORT=='status'?'selected':''}>Sort: status</option><option value=name ${FSORT=='name'?'selected':''}>Sort: name</option></select><button class="btn alt" onclick="FULLT=0;go('friends')">↻ Refresh</button></div>
  <div class=row style="margin-top:8px"><input id=addfr placeholder="Add friend by username" onkeydown="if(event.key=='Enter')addFriend()"><button class=btn onclick="addFriend()">Send request</button></div>
  <details style="margin-top:8px"><summary>Add several people at once</summary><textarea id=addmany rows=3 placeholder="Usernames separated by spaces, commas or new lines"></textarea><button class=btn onclick="addMany()">Send requests</button></details>
 <div id=rq></div><div id=fl>Loading…</div><div id=fev></div>`:`<div class=card>Connect your account first. <button class=btn onclick="go('account')">Connect</button></div>`},
@@ -1662,13 +2030,14 @@ hub(){const o=S.opts;return `<h2>Hub settings</h2>
   <div class=row style="margin-top:8px"><input id=cap placeholder="Path to list (optional), e.g. data.games" value="${esc((S.capi||{}).path||'')}" style="flex:1;min-width:220px"><button class=btn onclick="capiSave()">Save</button><button class="btn alt" onclick="capiTest()">Save &amp; test</button></div>
   <small id=capir></small></details></div>
  <div class=card><b>Home hero (top game)</b><small>Which game is shown at the top of Home.</small><select onchange="save({opts:{hero:this.value}})"><option value=hub ${o.hero!='roblox'?'selected':''}>Last game I launched from Sober Hub</option><option value=roblox ${o.hero=='roblox'?'selected':''}>First game in my Roblox Continue list</option></select></div>
- <div class=card><b>Friend notifications</b><small>Animated pop-up cards when friends start playing or come online (checked every 30 seconds while the hub is open). Pinned = only friends you starred on the Friends page.</small><div class=row style="margin-top:8px"><select onchange="setNotify(this.value)">${[['off','Off'],['pinned','Pinned friends only'],['all','All friends']].map(([v,l])=>`<option value=${v} ${o.notify==v?'selected':''}>${l}</option>`).join('')}</select><button class="btn alt sm" onclick="ntest()">🔔 Test notification</button></div>
+ <div class=card><b>Chat pop-ups</b><label style="display:block;margin:6px 0"><input type=checkbox ${o.chatpop!='0'?'checked':''} onchange="setOpt('chatpop',this.checked?'1':'0')"> Show a pop-up card when a new chat message arrives <small style="display:inline">- chime, desktop alerts and quiet hours follow the settings below</small></label></div>
+ <div class=card><b>Friend notifications</b><small>Animated pop-up cards when friends start playing or come online (checked about every 10 seconds while the hub is open). Pinned = only friends you starred on the Friends page.</small><div class=row style="margin-top:8px"><select onchange="setNotify(this.value)">${[['off','Off'],['pinned','Pinned friends only'],['all','All friends']].map(([v,l])=>`<option value=${v} ${o.notify==v?'selected':''}>${l}</option>`).join('')}</select><button class="btn alt sm" onclick="ntest()">🔔 Test notification</button></div>
   ${[['nonline','Also notify when they come online'],['nsound','Play a chime'],['ndesk','Desktop notification when the hub is in the background']].map(([k,l])=>`<label style="display:block;margin:6px 0"><input type=checkbox ${o[k]!='0'?'checked':''} onchange="setOpt('${k}',this.checked?'1':'0')"> ${l}</label>`).join('')}</div>
  <div class=card><b>Quiet hours</b><small>No friend pop-ups, chimes or desktop alerts during these hours. Last-online tracking keeps running.</small><label style="display:block;margin:8px 0"><input type=checkbox ${o.qon=='1'?'checked':''} onchange="setOpt('qon',this.checked?'1':'0')"> Enable quiet hours</label><div class=row><input type=time value="${esc(o.qs||'23:00')}" onchange="setOpt('qs',this.value)"><span>to</span><input type=time value="${esc(o.qe||'07:00')}" onchange="setOpt('qe',this.value)"></div></div>
  <div class=card><b>Games</b><label style="display:block;margin:6px 0"><input type=checkbox ${o.backhub!='0'?'checked':''} onchange="setOpt('backhub',this.checked?'1':'0')"> Return to Sober Hub when I leave a game <small style="display:inline">- Sober closes instead of showing its own home screen (only for games started from the hub; your own Sober setting is restored afterwards)</small></label></div>
  <div class=card><b>Updates</b><small>Sober Hub v${esc(S.version||'')} · checks GitHub on start and every 6 hours. A newer sober_hub.py in the repo is installed automatically (the old file is kept as sober_hub.py.bak).</small><label class=row style="margin:8px 0"><input type=checkbox ${o.autoupd!='0'?'checked':''} onchange="save({opts:{autoupd:this.checked?'1':'0'}})"> Update automatically</label><button class=btn onclick="updNow(this)">Check for updates now</button><details open style="margin-top:12px"><summary><b>Update log</b></summary>${(S.changelog||[]).map(c=>`<b style="display:block;margin-top:8px">v${esc(c.v)}</b><ul style="margin:4px 0 0 18px">${c.notes.map(n=>`<li>${esc(n)}</li>`).join('')}</ul>`).join('')}</details></div>
- <div class=card><b>Healthy play</b><small>Gentle reminders while a game launched from the hub is running. They show in the hub and as a desktop alert.</small><label style="display:block;margin:8px 0"><input type=checkbox ${o.brk=='1'?'checked':''} onchange="setOpt('brk',this.checked?'1':'0')"> Remind me to take a break</label>
-  <div class=row>Every <select onchange="setOpt('brkmin',this.value)">${[30,45,60,90,120].map(m=>`<option value=${m} ${(+o.brkmin||60)==m?'selected':''}>${m} min</option>`).join('')}</select> of playing · Daily limit <select onchange="setOpt('lim',this.value)">${[[0,'Off'],[60,'1 hour'],[120,'2 hours'],[180,'3 hours'],[240,'4 hours']].map(([m,l])=>`<option value=${m} ${(+o.lim||0)==m?'selected':''}>${l}</option>`).join('')}</select><button class="btn alt sm" onclick="remind('Time for a break','This is what a reminder looks like.')">Test</button></div></div>
+ <div class=card><b>Healthy play</b><small>Break reminders are gentle. The daily limit is not: once it is used up, Sober is force-closed and stays closed until tomorrow, unless you choose Remind later (15 min) or turn the limit off. Sober Hub has to be running.</small><label style="display:block;margin:8px 0"><input type=checkbox ${o.brk=='1'?'checked':''} onchange="setOpt('brk',this.checked?'1':'0')"> Remind me to take a break</label>
+  <div class=row>Every <select onchange="setOpt('brkmin',this.value)">${[30,45,60,90,120].map(m=>`<option value=${m} ${(+o.brkmin||60)==m?'selected':''}>${m} min</option>`).join('')}</select> of playing · Daily limit <select onchange="setOpt('lim',this.value)">${[[0,'Off'],[60,'1 hour'],[120,'2 hours'],[180,'3 hours'],[240,'4 hours']].map(([m,l])=>`<option value=${m} ${(+o.lim||0)==m?'selected':''}>${l}</option>`).join('')}</select><button class="btn alt sm" onclick="remind('Time for a break','This is what a reminder looks like.')">Test</button>${(+o.lim||0)?'<button class="btn alt sm" onclick="limitSnooze()">Remind me later (15 min)</button>':''}</div></div>
  <div class=card><b>🩺 Health check</b><small>Tests Sober, your Roblox session, the connection and the optional tools some features rely on.</small><button class=btn onclick="doctor(this)">Run health check</button><div id=docr style="margin-top:10px"></div></div>
  ${hiddenCard()}<div class=card><b>Keyboard shortcuts</b><small><code>Ctrl+K</code> quick jump to tabs/games/links · <code>/</code> focus search · <code>Esc</code> close pop-ups</small></div>`},
 style(){return `<h2>Style & CSS</h2><div class=card><b>Presets</b><div class=row>${Object.keys(PRESETS).map(k=>`<button class="btn alt" onclick="preset('${k}')">${k}</button>`).join('')}</div>
@@ -1676,7 +2045,7 @@ style(){return `<h2>Style & CSS</h2><div class=card><b>Presets</b><div class=row
  <div class=row style="margin-top:10px">Tile size <input type=range min=100 max=240 value=${S.theme.tile} oninput="save({theme:{tile:this.value}},1)"> <label><input type=checkbox ${S.theme.compact=='1'?'checked':''} onchange="save({theme:{compact:this.checked?'1':'0'}},1)"> Compact layout</label></div></div>
  <div class=card><b>Custom CSS</b><small>Applies live. Overrides everything above.</small><textarea id=css rows=16 oninput="$('#user').textContent=cssFix(this.value)">${esc(S.css)}</textarea>
  <button class=btn onclick="save({css:$('#css').value})">Apply & save</button><button class="btn alt" onclick="$('#css').value=TEMPLATE;$('#css').oninput()">Insert template</button><button class="btn alt" onclick="$('#css').value='';$('#css').oninput()">Clear</button></div>`},
-data(){return `<h2>Data</h2><div class=card><button class=btn onclick="exp()">Export backup</button><label class="btn alt">Import<input type=file hidden onchange="imp(this.files[0])"></label><button class="btn alt" onclick="expCSV()">Playtime CSV</button>${S.connected?'<button class="btn alt" onclick="expFriends()">Friends CSV</button>':''}<button class="btn alt" onclick="ask('Reset all playtime?',{ok:'Reset',danger:1}).then(y=>y&&api('clear',{what:['play','daily']}).then(load))">Reset playtime</button></div><small>Stored in ~/.config/sober-hub/data.json (permissions 600). Backups never include your Roblox cookie.</small>`},
+data(){return `<h2>Data</h2><div class=card><button class=btn onclick="exp()">Export backup</button><label class="btn alt">Import<input type=file hidden onchange="imp(this.files[0])"></label><button class="btn alt" onclick="expCSV()">Playtime CSV</button>${S.connected?'<button class="btn alt" onclick="expFriends()">Friends CSV</button>':''}<button class="btn alt" onclick="ask('Reset all playtime?',{ok:'Reset',danger:1}).then(y=>y&&api('clear',{what:['play','daily','seen']}).then(load))">Reset playtime</button></div><small>Stored in ~/.config/sober-hub/data.json (permissions 600). Backups never include your Roblox cookie.</small>`},
 account(){const u=S.user;return `<h2>Account</h2>${u?`<div class=card><div class=row><img class=av src="${esc(u.avatar)}"><div><b>${esc(u.display)}</b> @${esc(u.name)}<small>${S.connected?'✅ Connected':'Public profile only'} · ${u.friends} friends · joined ${u.created}${u.robux!=null?' · R$ '+u.robux.toLocaleString():''}</small></div></div><button class="btn alt" onclick="api('disconnect',{}).then(load)">${S.connected?'Disconnect & delete cookie':'Sign out'}</button></div>`:''}
  ${S.connected?'':`<div class=card><b>Log in with Quick Login</b><small>No cookie to copy. The hub shows a code; you approve it on roblox.com while you're logged in there (the same flow Roblox uses to sign in on a TV). Your password is never typed into the hub.</small>
  <div id=qlbox><button class=btn onclick="qlStart()">Get a login code</button></div></div>
@@ -1687,27 +2056,30 @@ account(){const u=S.user;return `<h2>Account</h2>${u?`<div class=card><div class
  <small>Playing still uses Sober's own login — open Sober once and sign in there.</small>`}};
 const AFTER={
 async home(){healMissing();refreshHome();
- if(S.connected){api('lastplayed').then(r=>{RC=(r&&r.games)||[];refreshHome()});
-  api('friends').then(l=>{const fr=$('#fr');if(l.error){fr&&(fr.innerHTML=esc(l.error));return}setFriends(l);fr&&(fr.innerHTML=frs(FR));const fo=$('#fo');fo&&(fo.textContent=FR.filter(f=>f.status==2).length+' / '+FR.length)})}
- const d=await api('discover');DISC=d.error?[]:d;drawDisc()},
-async friends(){if(!S.connected)return;reqs();evDraw();const l=await api('friends');if(l.error)return $('#fl').innerHTML=esc(l.error);setFriends(l);renderFriends()},
+ if(S.connected){paintFriends();fullFriends();stream('lastplayed',{},r=>{if(r.games&&(r.games.length||!RC.length)){RC=r.games;refreshHome()}})}
+ drawDisc();await streamDisc()},
+async friends(){if(!S.connected)return;paintFriends();reqs();evDraw();await fullFriends();evDraw()},
 games(){pendingQ&&gsearch();pendingQ=''},
 history(){rHist()},
 async chat(){if(!S.connected)return;clearInterval(CVT);CVT=setInterval(()=>{if(tab!='chat'){clearInterval(CVT);return}loadConvs(true,1);CID&&openConv(CID,1)},8000);await loadConvs(true);CID&&openConv(CID)}};
 const CHAT='https://apis.roblox.com/platform-chat-api/v1/';
 const cvOther=c=>(c.participant_user_ids||[]).find(i=>i!=S.user.id);
 const cvName=c=>{if(c.type=='one_to_one'){const o=cvOther(c),u=(c.user_data||{})[o];return u?(u.combined_name||u.display_name||u.name):(c.name||'Chat')}return c.name||'Group chat'};
-async function loadConvs(reset,quiet){const r=await rb(CHAT+'get-user-conversations?include_user_data=true&pageSize=30'+(reset||!CVC?'':'&cursor='+encodeURIComponent(CVC)));const el=$('#cvl');if(!el)return;
- if(r.error){quiet||(el.innerHTML=esc(r.error));return}
+function drawConvs(){const el=$('#cvl');if(!el)return;const hc=hcSet();
+ el.innerHTML=CV.map((c,i)=>{const p=c.preview_message||(c.messages||[])[0]||{};return `<div class="row" style="flex-wrap:nowrap;padding:8px;border-radius:var(--radius);cursor:pointer;${c.id==CID?'background:#ffffff14':''}" onclick="openConv('${esc(c.id)}')" oncontextmenu="convMenu(event,${i})">${c.type=='one_to_one'?thImg('users/avatar-headshot',cvOther(c),'style="width:38px;height:38px;border-radius:50%;background:#ffffff0d;flex:none"'):'<span style="width:38px;flex:none;text-align:center">👥</span>'}<div style="min-width:0;flex:1"><b style="display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(cvName(c))}</b><small style="margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(hc.has(String(p.sender_user_id))?'🙈 hidden':(p.content||''))}</small></div>${c.unread_message_count?`<span class=badge>${c.unread_message_count}</span>`:''}</div>`}).join('')+(CVC?'<button class="btn alt" style="width:100%" onclick="loadConvs()">Load more chats</button>':'')||'<small>No chats yet</small>'}
+async function loadConvs(reset,quiet){if(reset&&CV.length)drawConvs();const r=await rb(CHAT+'get-user-conversations?include_user_data=true&pageSize=30'+(reset||!CVC?'':'&cursor='+encodeURIComponent(CVC)));const el=$('#cvl');if(!el)return;
+ if(r.error){quiet||CV.length||(el.innerHTML=esc(r.error));return}
  const hc=hcSet(),l=(r.conversations||[]).filter(c=>!(c.type=='one_to_one'&&hc.has(String(cvOther(c)))));if(reset)CV=l;else CV=CV.concat(l);CVC=r.next_cursor||null;
- const ids=CV.filter(c=>c.type=='one_to_one').map(cvOther).filter(Boolean),av=ids.length?await th('users/avatar-headshot','userIds',[...new Set(ids)]):{};
- el.innerHTML=CV.map((c,i)=>{const p=c.preview_message||(c.messages||[])[0]||{};return `<div class="row" style="flex-wrap:nowrap;padding:8px;border-radius:var(--radius);cursor:pointer;${c.id==CID?'background:#ffffff14':''}" onclick="openConv('${esc(c.id)}')" oncontextmenu="convMenu(event,${i})"><img src="${esc(c.type=='one_to_one'?av[cvOther(c)]||'':'')}" style="width:38px;height:38px;border-radius:50%;background:#ffffff0d;flex:none"><div style="min-width:0;flex:1"><b style="display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(cvName(c))}</b><small style="margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(hc.has(String(p.sender_user_id))?'🙈 hidden':(p.content||''))}</small></div>${c.unread_message_count?`<span class=badge>${c.unread_message_count}</span>`:''}</div>`}).join('')+(CVC?'<button class="btn alt" style="width:100%" onclick="loadConvs()">Load more chats</button>':'')||'<small>No chats yet</small>'}
-async function openConv(id,quiet){CID=id;const c=CV.find(x=>x.id==id)||{},r=await rb(CHAT+'get-conversation-messages?conversation_id='+encodeURIComponent(id)),p=$('#cvp');if(!p)return;
- if(r.error){quiet||(p.innerHTML=esc(r.error));return}
+ drawConvs();lazyTh('users/avatar-headshot','userIds',CV.filter(c=>c.type=='one_to_one').map(cvOther).filter(Boolean))}
+const MSG={};
+async function openConv(id,quiet){CID=id;if(!quiet&&$('#cvp')){CLAST='';if(MSG[id])drawConv(id,MSG[id],1);else $('#cvp').innerHTML='<small>Loading…</small>'}
+ const r=await rb(CHAT+'get-conversation-messages?conversation_id='+encodeURIComponent(id));if(CID!=id||!$('#cvp'))return;
+ if(r.error){quiet||MSG[id]||($('#cvp').innerHTML=esc(r.error));return}MSG[id]=r;drawConv(id,r,quiet||CLAST!='')}
+function drawConv(id,r,quiet){const c=CV.find(x=>x.id==id)||{},p=$('#cvp');if(!p)return;
  const hcs=hcSet(),m=(r.messages||[]).filter(x=>!hcs.has(String(x.sender_user_id))).slice().sort((a,b)=>String(a.created_at).localeCompare(String(b.created_at))),last=m.length?m[m.length-1].id:'';
- if(quiet&&$('#cvm')&&last==CLAST)return;CLAST=last;const U=c.user_data||{},keep=$('#cvi')?$('#cvi').value:'';
- p.innerHTML=`<div class=row style="justify-content:space-between"><b>${esc(cvName(c))}</b>${c.type=='one_to_one'&&cvOther(c)?`<span><button class="btn alt sm" onclick="PU='${esc((U[cvOther(c)]||{}).name||'')}';go('profile')">Profile</button><button class="btn alt sm" onclick="hideChat(${cvOther(c)})">🙈 Hide chats</button></span>`:''}</div><div id=cvm style="flex:1;overflow:auto;padding:10px 0">${m.map(x=>{const me=x.sender_user_id==S.user.id,u=U[x.sender_user_id]||{};return `<div style="display:flex;justify-content:${me?'flex-end':'flex-start'};margin:4px 0"><div ${me?'':`oncontextmenu="msgMenu(event,${x.sender_user_id})"`} style="max-width:75%;padding:7px 12px;border-radius:14px;background:${me?'var(--accent)':'#ffffff14'}">${!me&&c.type!='one_to_one'?`<small style="margin:0 0 2px">${esc(u.display_name||u.name||'')}</small>`:''}${x.is_deleted?'<i>message deleted</i>':esc(x.content)}<small style="margin:3px 0 0;font-size:10px;color:${me?'#ffffffb0':'var(--muted)'}">${esc(String(x.created_at||'').slice(11,16))}</small></div></div>`}).join('')||'<small>No messages yet — say hi 👋</small>'}</div><div class=row style="flex-wrap:nowrap"><input id=cvi value="${esc(keep)}" placeholder="Message…" maxlength=500 style="flex:1" onkeydown="if(event.key=='Enter')sendMsg()"><button class=btn onclick="sendMsg()">Send</button></div>`;
- const box=$('#cvm');box&&(box.scrollTop=box.scrollHeight);
+ const key=id+':'+last;if(quiet&&$('#cvm')&&key==CLAST)return;CLAST=key;const U=c.user_data||{},keep=$('#cvi')&&$('#cvi').dataset.c==id?$('#cvi').value:'';
+ p.innerHTML=`<div class=row style="justify-content:space-between"><b>${esc(cvName(c))}</b>${c.type=='one_to_one'&&cvOther(c)?`<span><button class="btn alt sm" onclick="PU='${esc((U[cvOther(c)]||{}).name||'')}';go('profile')">Profile</button><button class="btn alt sm" onclick="hideChat(${cvOther(c)})">🙈 Hide chats</button></span>`:''}</div><div id=cvm style="flex:1;overflow:auto;padding:10px 0">${m.map(x=>{const me=x.sender_user_id==S.user.id,u=U[x.sender_user_id]||{};return `<div style="display:flex;justify-content:${me?'flex-end':'flex-start'};margin:4px 0"><div ${me?'':`oncontextmenu="msgMenu(event,${x.sender_user_id})"`} style="max-width:75%;padding:7px 12px;border-radius:14px;background:${me?'var(--accent)':'#ffffff14'}">${!me&&c.type!='one_to_one'?`<small style="margin:0 0 2px">${esc(u.display_name||u.name||'')}</small>`:''}${x.is_deleted?'<i>message deleted</i>':esc(x.content)}<small style="margin:3px 0 0;font-size:10px;color:${me?'#ffffffb0':'var(--muted)'}">${esc(String(x.created_at||'').slice(11,16))}</small></div></div>`}).join('')||'<small>No messages yet — say hi 👋</small>'}</div><div class=row style="flex-wrap:nowrap"><input id=cvi data-c="${esc(id)}" value="${esc(keep)}" placeholder="Message…" maxlength=500 style="flex:1" onkeydown="if(event.key=='Enter')sendMsg()"><button class=btn onclick="sendMsg()">Send</button></div>`;
+ const box=$('#cvm');box&&(box.scrollTop=box.scrollHeight);$('#cvi')&&!quiet&&$('#cvi').focus();
  if(c.unread_message_count){c.unread_message_count=0;rb(CHAT+'mark-conversations',{conversation_ids:[id]});loadConvs(true,1);badge()}}
 async function sendMsg(){const i=$('#cvi'),t=i&&i.value.trim();if(!t||!CID)return;i.value='';const r=await rb(CHAT+'send-messages',{conversation_id:CID,messages:[{content:t}]});if(r.error){toast(r.error);i.value=t;return}openConv(CID);loadConvs(true,1)}
 async function chatWith(uid){if(!S.connected)return toast('Connect your account first');if(hcSet().has(String(uid))){await unhideChat(uid);toast('Chats from this player are visible again')}toast('Opening chat…');
@@ -1715,21 +2087,26 @@ async function chatWith(uid){if(!S.connected)return toast('Connect your account 
   found=(r.conversations||[]).find(c=>c.type=='one_to_one'&&(c.participant_user_ids||[]).includes(uid));cursor=r.next_cursor;if(!cursor)break}
  if(!found){const r=await rb(CHAT+'create-conversations',{conversations:[{name:'',type:'one_to_one',participant_user_ids:[uid]}],include_user_data:true});if(r.error)return toast("Couldn't start chat: "+r.error,6000);found=(r.conversations||[])[0]}
  if(!found||!found.id)return toast("Roblox didn't return a chat — try starting it once on roblox.com");CID=found.id;CLAST='';go('chat')}
-const frow=([f,i])=>`<tr oncontextmenu="friendMenu(event,${f.id})"><td style="width:48px"><img src="${esc(f.avatar||'')}" style="width:36px;height:36px;border-radius:50%"></td><td><b>${esc(f.display)}</b> <small style="display:inline">@${esc(f.name)}</small></td><td>${f.status==0?`<small style="margin:0" title="${esc(f.seen?new Date(f.seen*1000).toLocaleString():'')}">${esc(seenTxt(f))}</small>`:esc(f.where||'')}</td><td style="text-align:right;white-space:nowrap">${f.status==2&&f.place?`<button class="btn sm" onclick="joinFriend(${f.id})">Join</button>`:''}<button class="btn alt sm" title="Message" onclick="chatWith(${f.id})">💬</button><button class="btn alt sm" title="Pin / unpin" onclick="pin(${f.id})">${(S.pinned||[]).includes(f.id)?'★':'☆'}</button><button class="btn alt sm" onclick="PU='${esc(f.name)}';go('profile')">Profile</button><button class="btn alt sm" onclick="unfriend(${f.id})">Unfriend</button></td></tr>`;
+const frow=([f,i])=>`<tr class="${f.stale?'stale':''}" oncontextmenu="friendMenu(event,${f.id})"><td style="width:48px"><img loading=lazy decoding=async src="${esc(f.avatar||'')}" style="width:36px;height:36px;border-radius:50%"></td><td><b>${esc(f.display)}</b> <small style="display:inline">@${esc(f.name)}</small></td><td>${f.stale?'<small style="margin:0">updating…</small>':f.status==0?`<small style="margin:0" title="${esc(f.seen?new Date(f.seen*1000).toLocaleString():'')}">${esc(seenTxt(f))}</small>`:esc(f.where||'')}</td><td style="text-align:right;white-space:nowrap">${f.status==2&&f.place&&!f.stale?`<button class="btn sm" onclick="joinFriend(${f.id})">Join</button>`:''}<button class="btn alt sm" title="Message" onclick="chatWith(${f.id})">💬</button><button class="btn alt sm" title="Pin / unpin" onclick="pin(${f.id})">${(S.pinned||[]).includes(f.id)?'★':'☆'}</button><button class="btn alt sm" onclick="PU='${esc(f.name)}';go('profile')">Profile</button><button class="btn alt sm" onclick="unfriend(${f.id})">Unfriend</button></td></tr>`;
 function renderFriends(){const el=$('#fl');if(!el)return;const q=FQ.toLowerCase(),pn=new Set(S.pinned||[]);
  let m=FR.map((f,i)=>[f,i]).filter(([f])=>!q||(f.name+' '+f.display+' '+(f.where||'')).toLowerCase().includes(q));
  if(FSORT=='name')m.sort((a,b)=>a[0].display.localeCompare(b[0].display));
  el.innerHTML=[['⭐ Pinned',null],['In game',2],['Online',1],['In Studio',3],['Offline',0]].map(([n,s])=>{const g=m.filter(([f])=>s===null?pn.has(f.id):(!pn.has(f.id)&&f.status==s));if(s===0&&FSORT!='name')g.sort((a,b)=>(b[0].seen||0)-(a[0].seen||0));return g.length?`<h3>${n} (${g.length})</h3><div class=card><table>${g.map(frow).join('')}</table></div>`:''}).join('')||'<small>No friends match</small>';
- const c=k=>FR.filter(f=>f.status==k).length,e=$('#fsum');e&&(e.textContent=`${FR.length} friends · ${c(2)} in game · ${c(1)} online`)}
-async function pin(id){const p=new Set(S.pinned||[]);p.has(id)?p.delete(id):p.add(id);await save({pinned:[...p]},1);setFriends(FR);renderFriends()}
+ const c=k=>FR.filter(f=>f.status==k).length,e=$('#fsum');e&&(e.textContent=`${FR.length} friends · ${c(2)} in game · ${c(1)} online`+(FRP&&!FDONE?' · updating…':''))}
+async function pin(id){const p=new Set(S.pinned||[]);p.has(id)?p.delete(id):p.add(id);await save({pinned:[...p]},1);setFriends(FR);paintFriends()}
 async function addFriend(){const n=$('#addfr').value.trim();if(!n)return;const r=await rb('https://users.roblox.com/v1/usernames/users',{usernames:[n],excludeBannedUsers:true}),u=r.data&&r.data[0];if(!u)return toast(r.error||'User not found');
  guard(rb(`https://friends.roblox.com/v1/users/${u.id}/request-friend`,{}),'Request sent to '+u.name)}
-async function reqs(){const el=$('#rq');if(!el)return;const r=await api('frequests');if(!$('#rq'))return;if(r.error||!r.length){el.innerHTML=r.error?`<small>${esc(r.error)}</small>`:'<small style="margin-top:10px">No pending friend requests</small>';return}
- RQ=r;if(S.opts&&S.opts.hidereq){el.innerHTML=`<small style="margin-top:10px">Friend requests hidden (${r.length}) <button class="btn alt sm" onclick="toggleReq()">Show</button></small>`;return}
- el.innerHTML=`<h3>Friend requests (${r.length}) <button class="btn sm" onclick="bulkReq('accept-friend-request')">Accept all</button><button class="btn alt sm" onclick="bulkReq('decline-friend-request')">Decline all</button><button class="btn alt sm" onclick="toggleReq()">Hide</button></h3><div class=card><table>${r.map(x=>`<tr><td style="width:50px"><img src="${esc(x.avatar||'')}" style="width:40px;height:40px;border-radius:50%"></td><td><b>${esc(x.display)}</b> <small style="display:inline">@${esc(x.name)}${x.mutual?' · '+x.mutual+' mutual':''}</small></td><td style="text-align:right"><button class=btn onclick="fr(${x.id},'accept-friend-request')">Accept</button><button class="btn alt" onclick="fr(${x.id},'decline-friend-request')">Decline</button></td></tr>`).join('')}</table></div>`;RQ=r}
+let RQSEQ=0;
+function drawReqs(r,busy){const el=$('#rq');if(!el)return;
+ if(!r.length){el.innerHTML=busy?'<small style="margin-top:10px">Checking friend requests…</small>':'<small style="margin-top:10px">No pending friend requests</small>';return}
+ if(S.opts&&S.opts.hidereq){el.innerHTML=`<small style="margin-top:10px">Friend requests hidden (${r.length}) <button class="btn alt sm" onclick="toggleReq()">Show</button></small>`;return}
+ el.innerHTML=`<h3>Friend requests (${r.length}${busy?'…':''}) ${busy?'':`<button class="btn sm" onclick="bulkReq('accept-friend-request')">Accept all</button><button class="btn alt sm" onclick="bulkReq('decline-friend-request')">Decline all</button>`}<button class="btn alt sm" onclick="toggleReq()">Hide</button></h3><div class=card><table>${r.map(x=>`<tr><td style="width:50px"><img loading=lazy src="${esc(x.avatar||'')}" style="width:40px;height:40px;border-radius:50%"></td><td><b>${esc(x.display)}</b> <small style="display:inline">@${esc(x.name)}${x.mutual?' · '+x.mutual+' mutual':''}</small></td><td style="text-align:right"><button class=btn onclick="fr(${x.id},'accept-friend-request')">Accept</button><button class="btn alt" onclick="fr(${x.id},'decline-friend-request')">Decline</button></td></tr>`).join('')}</table></div>`}
+async function reqs(){const n=++RQSEQ,uid=FUID,old=RQ,got=[];let err='';drawReqs(old,1);
+ await stream('frequests',{},e=>{if(n!=RQSEQ||uid!==FUID)return;if(e.error){err=e.error;return}got.push(...e.requests);if(!old.length)drawReqs(got,1)});
+ if(n!=RQSEQ||uid!==FUID)return;if(err){const el=$('#rq');if(el&&!old.length)el.innerHTML=`<small>${esc(err)}</small>`;else drawReqs(old);return}RQ=got;drawReqs(RQ)}
 let RQ=[];
 async function bulkReq(a){if(!RQ.length||!await ask((a[0]=='a'?'Accept':'Decline')+' all '+RQ.length+' requests?',{ok:a[0]=='a'?'Accept all':'Decline all',danger:a[0]!='a'}))return;let ok=0;for(const x of RQ){const r=await rb(`https://friends.roblox.com/v1/users/${x.id}/${a}`,{});if(!r.error)ok++;else if(/too many|flood|limit/i.test(r.error)){toast(r.error);break}await new Promise(r=>setTimeout(r,350))}toast(ok+' done');go('friends')}
-const fr=(id,a)=>guard(rb(`https://friends.roblox.com/v1/users/${id}/${a}`,{}),'Done').then(()=>load().then(()=>tab=='friends'&&AFTER.friends()));
+const fr=(id,a)=>guard(rb(`https://friends.roblox.com/v1/users/${id}/${a}`,{}),'Done').then(r=>{if(a=='unfriend'&&!r.error){FM.delete(id);setFriends([...FM.values()]);paintSoon()}}).then(()=>{FULLT=0;load()});
 const unfriend=id=>ask('Remove this friend?',{ok:'Remove',danger:1}).then(y=>y&&fr(id,'unfriend'));
 let QLT=null;
 function qlStop(){clearInterval(QLT);QLT=null}
@@ -1755,9 +2132,10 @@ async function updPoll(){const u=await api('upd_status',{});if(u.error&&!u.state
  else if((u.state=='installed'||u.state=='failed')&&!u.shown)updShow(u)}
 async function signin(){const r=await api('user',{name:$('#un').value});r.error?toast(r.error):load()}
 function rnd(){const g=S.favs[Math.random()*S.favs.length|0];play(g.place,g.name,g.icon)}
-async function surprise(){const d=DISC.length?DISC:await api('discover'),all=(d.error?[]:d).flatMap(s=>s.games).filter(g=>!hidSet().has(String(g.place)));if(!all.length)return toast('Nothing to pick from');openGame(all[Math.random()*all.length|0].place)}
+async function surprise(){if(!DISC.length)await streamDisc();const all=DISC.flatMap(s=>s.games).filter(g=>!hidSet().has(String(g.place)));if(!all.length)return toast('Nothing to pick from');openGame(all[Math.random()*all.length|0].place)}
 function quick(run){const l=parseLink($('#ql').value);if(!l)return toast('Paste a roblox.com/games link or a place ID');run?play(l.place,'','',l.job,l.code):openGame(l.place)}
-async function gsearch(){const r=await api('search',{q:$('#gs').value});$('#res').innerHTML=r.error?esc(r.error):r.map(g=>tile(g,'👤 '+g.playing)).join('')||'<small>No results</small>'}
+let GSQ=0;
+async function gsearch(){const n=++GSQ;$('#res').innerHTML='Searching…';await stream('search',{q:$('#gs').value},e=>{const el=$('#res');if(n!=GSQ||!el)return;el.innerHTML=e.error?esc(e.error):e.games.map(g=>tile(g,'👤 '+g.playing)).join('')||'<small>No results</small>'})}
 async function fav(g,on){const f=S.favs.filter(x=>x.place!=g.place);if(on)f.push({place:g.place,name:g.name,icon:g.icon});await save({favs:f},1);S.favs=f}
 async function favFirst(i){const f=[...S.favs],[x]=f.splice(i,1);f.unshift(x);await save({favs:f},1);go('library')}
 async function favDel(p){await fav({place:p},false);go('library')}
@@ -1769,7 +2147,11 @@ async function delColl(ci){const C=JSON.parse(JSON.stringify(S.collections||{}))
 async function rmColl(ci,gi){const C=JSON.parse(JSON.stringify(S.collections||{})),n=Object.keys(C)[ci];C[n].splice(gi,1);await save({collections:C},1);go('library')}
 async function addToColl(v){if(v==='')return;const C=JSON.parse(JSON.stringify(S.collections||{}));let n;if(v=='new'){n=(await askText('Collection name','',{title:'New collection'})||'').trim();if(!n)return}else n=Object.keys(C)[+v];
  C[n]=C[n]||[];if(!C[n].some(x=>x.place==cur.place))C[n].push({place:cur.place,name:cur.name,icon:cur.icon});await save({collections:C});openGame(cur.place)}
-async function openGame(p,focus){if(tab!='game')PT=tab;tab='game';document.querySelectorAll('nav a.on').forEach(a=>a.classList.remove('on'));$('#main').innerHTML='Loading…';const g=await api('game',{place:p});if(g.error){$('#main').innerHTML=esc(g.error);return}cur=g;
+const GI={};
+async function openGame(p,focus){if(tab!='game')PT=tab;tab='game';SHOWN='game';const n=++NAV;document.querySelectorAll('nav a.on').forEach(a=>a.classList.remove('on'));
+ const k=GI[p]||GM[p];cur=null;$('#main').innerHTML=`<a class="btn alt" onclick="go(PT||'games')">← Back</a>`+(k?`<div class=card><div class=row style="align-items:flex-start;gap:20px"><img src="${esc(k.icon||'')}" style="width:200px;border-radius:var(--radius)"><div><h2 style="margin:0">${esc(k.name||p)}</h2><button class="btn play" onclick="play(${p},GM[${p}].name||'',GM[${p}].icon||'')">▶ Play</button><small>Loading details…</small></div></div></div>`:'<div class=card>Loading…</div>');
+ if(k)GM[p]={...k,place:p};
+ const g=await api('game',{place:p});if(n!=NAV)return;if(g.error){$('#main').innerHTML=`<a class="btn alt" onclick="go(PT||'games')">← Back</a><div class=card>${esc(g.error)}</div>`;return}cur=g;GI[p]=g;
  const pl2=S.play[p]||{},h=lastSrv(p),isF=S.favs.some(f=>f.place==p),C=S.collections||{};
  $('#main').innerHTML=`<a class="btn alt" onclick="go(PT||'games')">← Back</a><div class=card><div class=row style="align-items:flex-start;gap:20px"><img src="${esc(g.icon)}" style="width:200px;border-radius:var(--radius)"><div style="flex:1;min-width:260px"><h2 style="margin:0">${esc(g.name)}</h2><small>By ${esc(g.creator)} · updated ${g.updated} · max ${g.maxp} players</small>
  <p><span class=stat><b>${g.like!=null?'👍 '+g.like+'%':'—'}</b>rating</span><span class=stat><b>${g.playing.toLocaleString()}</b>playing</span><span class=stat><b>${g.visits.toLocaleString()}</b>visits</span><span class=stat><b>${g.favs.toLocaleString()}</b>favorites</span></p>
@@ -1781,8 +2163,10 @@ async function openGame(p,focus){if(tab!='game')PT=tab;tab='game';document.query
 const SVOPT=[['best','Best: 2-3 open slots, low ping'],['ping','Lowest ping'],['full','Fullest'],['empty','Emptiest'],['friends','With my friends']];
 let SVF={},SVSEQ=0,SVB=true;
 const inGame=(f,p)=>f.status==2&&(String(f.place)==String(p)||(cur&&cur.place==p&&f.universe&&f.universe==cur.uid));
-async function gameFriends(p){const l=await api('friends');if(Array.isArray(l))setFriends(l);const el=$('#gf');if(!el||!cur||cur.place!=p)return;const fp=FR.filter(f=>inGame(f,p));
- el.innerHTML=fp.length?`<div class=card><b>Friends playing this (${fp.length})</b><div class=rs style="margin-top:8px">${fp.map(f=>`<div class=fr onclick="joinFriend(${f.id})"><div class=ava><img src="${esc(f.avatar||'')}"><span class="dot s2"></span></div><b>${esc(f.display)}</b><small>${f.job?'Click to join':'Server hidden'}</small></div>`).join('')}</div></div>`:'';SV.length&&renderSV(p)}
+function drawGameFriends(p){const el=$('#gf');if(!el||!cur||cur.place!=p)return;const fp=FR.filter(f=>inGame(f,p)&&!f.stale);
+ const h=fp.length?`<div class=card><b>Friends playing this (${fp.length})</b><div class=rs style="margin-top:8px">${fp.map(f=>`<div class=fr onclick="joinFriend(${f.id})"><div class=ava><img src="${esc(f.avatar||'')}"><span class="dot s2"></span></div><b>${esc(f.display)}</b><small>${f.job?'Click to join':'Server hidden'}</small></div>`).join('')}</div></div>`:'';
+ if(el.dataset.h!=h){el.dataset.h=h;el.innerHTML=h;SV.length&&renderSV(p)}}
+async function gameFriends(p){if(!S.connected)return;drawGameFriends(p);await fullFriends();drawGameFriends(p)}
 const faceKey=u=>String(u).replace(/^https:\/\/[^/]+\//,'');
 function svList(p){const open=s=>s.max-s.playing,ping=(a,b)=>(a.ping??9999)-(b.ping??9999),fr=s=>FR.filter(f=>f.job==s.id);
  let l=SV.filter(s=>open(s)>0);
@@ -1794,9 +2178,10 @@ function svList(p){const open=s=>s.max-s.playing,ping=(a,b)=>(a.ping??9999)-(b.p
  else l.sort(ping);
  return l}
 async function srv(p){const el=$('#sv');if(!el)return;const n=++SVSEQ;SV=[];SVF={};el.innerHTML='Loading servers…';if(!SVOPT.some(o=>o[0]==SVS))SVS='best';
- const r=await api('servers',{place:p});if(n!=SVSEQ)return;if(r.error){el.textContent=r.error;return}SV=r.list;renderSV(p);loadFaces(p,n)}
-async function loadFaces(p,n){const want=svList(p).slice(0,40).flatMap(s=>s.tokens).filter(t=>!(t in SVF));if(!want.length)return;
- const r=await api('faces',{tokens:want});if(n!=SVSEQ||r.error)return;want.forEach(t=>SVF[t]=r.faces[t]||'');renderSV(p)}
+ let err='';await stream('servers',{place:p},e=>{if(n!=SVSEQ)return;if(e.error){err=e.error;return}SV=SV.concat(e.list);renderSV(p)});
+ if(n!=SVSEQ)return;if(!SV.length&&err&&$('#sv'))$('#sv').textContent=err;else renderSV(p)}
+async function loadFaces(p,n){const want=svList(p).slice(0,40).flatMap(s=>s.tokens).filter(t=>!(t in SVF));if(!want.length)return;want.forEach(t=>SVF[t]='');
+ await stream('faces',{tokens:want},e=>{if(n!=SVSEQ||!e.faces)return;Object.assign(SVF,e.faces);renderSV(p)})}
 function markBot(p,t){const u=SVF[t];if(!u)return;S.bacon=[...new Set([...(S.bacon||[]),faceKey(u)])];save({bacon:S.bacon},1);toast('Marked. Servers showing this avatar are hidden while the filter is on');renderSV(p)}
 function renderSV(p){const el=$('#sv');if(!el)return;const l=svList(p).slice(0,25);
  el.innerHTML=l.length?'<table>'+l.map(s=>`<tr><td>${s.playing}/${s.max} <small style="display:inline">(${s.max-s.playing} open)</small></td><td>${s.ping??'?'} ms</td><td>${s.fps} fps</td><td>${s.tokens.map(t=>SVF[t]?`<img src="${esc(SVF[t])}" title="Mark as bacon/bot" style="width:30px;height:30px;border-radius:50%;cursor:pointer" onclick="markBot(${p},'${esc(t)}')">`:'').join('')} ${FR.filter(f=>f.job==s.id).map(f=>`<span class=badge style="background:var(--green)">${esc(f.display)}</span>`).join('')}</td><td style="text-align:right"><button class="btn sm" onclick="pl(${p},'${esc(s.id)}')">Join</button></td></tr>`).join('')+'</table>':'<small>No servers match. Try another sort or turn off the filter.</small>';
@@ -1808,8 +2193,43 @@ async function capiTest(){await save(capiGet(),1);DISC=[];const el=$('#capir');e
  el.textContent=r.error?'Failed: '+r.error:`Works: ${r.games} games in ${r.sections} section(s), first is "${r.first}".`}
 function exp(){dl('sober-hub-backup.json',JSON.stringify({...S,capi:{...S.capi,headers:''}}),'application/json')}
 function expCSV(){const q=v=>'"'+String(v??'').replace(/"/g,'""')+'"';dl('sober-hub-playtime.csv',['game,place,seconds,launches,longest_seconds,last_played'].concat(Object.entries(S.play).map(([p,v])=>[q(v.name||p),p,Math.round(v.secs),v.launches,Math.round(v.longest||0),v.last?new Date(v.last*1e3).toISOString():''].join(','))).join('\n'),'text/csv')}
-async function expFriends(){const l=FR.length?FR:await api('friends'),q=v=>'"'+String(v??'').replace(/"/g,'""')+'"';dl('sober-hub-friends.csv',['id,username,display_name,last_online,last_game'].concat(l.map(f=>[f.id,q(f.name),q(f.display),q(f.status>0?'online now':f.seen?new Date(f.seen*1000).toISOString():''),q(f.sgame)].join(','))).join('\n'),'text/csv')}
+async function expFriends(){if(!FDONE){toast('Loading your friends first…');await streamFriends()}const l=FR,q=v=>'"'+String(v??'').replace(/"/g,'""')+'"';dl('sober-hub-friends.csv',['id,username,display_name,last_online,last_game'].concat(l.map(f=>[f.id,q(f.name),q(f.display),q(f.status>0?'online now':f.seen?new Date(f.seen*1000).toISOString():''),q(f.sgame)].join(','))).join('\n'),'text/csv')}
 async function imp(f){await api('import',{data:JSON.parse(await f.text())});load()}
+// ---- streaming and instant redraws
+// stream(name, body, onEvent): reads /api/stream/<name> line by line and hands over each piece as it arrives.
+async function stream(name,body,on){
+ try{const r=await fetch('/api/stream/'+name,{method:'POST',body:JSON.stringify(body||{})});
+  const feed=t=>{if(t.trim())on(JSON.parse(t))};
+  if(!r.body){(await r.text()).split('\n').forEach(feed);return}
+  const rd=r.body.getReader(),dec=new TextDecoder();let buf='';
+  for(;;){const{done,value}=await rd.read();if(value)buf+=dec.decode(value,{stream:true});const l=buf.split('\n');buf=l.pop();l.forEach(feed);if(done)break}
+  feed(buf)}catch(e){on({error:'Lost connection to Sober Hub'})}}
+// swr(url, draw): draws the last answer at once, then again only if Roblox's new answer is different.
+const SWR=new Map();
+async function swr(url,draw){const c=SWR.get(url);if(c)draw(c);const r=await rb(url);if(r.error){if(!c)draw(r);return}SWR.set(url,r);if(!c||JSON.stringify(c)!=JSON.stringify(r))draw(r)}
+// pictures: thImg() draws the <img> right away, lazyTh() fills the address in when Roblox answers.
+const TH={};
+const thImg=(kind,id,attr='')=>`<img loading=lazy decoding=async data-th="${kind}:${id}" ${TH[kind+':'+id]?`src="${esc(TH[kind+':'+id])}"`:''} ${attr}>`;
+const thFill=()=>document.querySelectorAll('img[data-th]:not([src])').forEach(e=>{const u=TH[e.dataset.th];if(u)e.src=u});
+async function lazyTh(kind,key,ids){thFill();const need=[...new Set(ids)].filter(i=>!TH[kind+':'+i]),parts=[];for(let i=0;i<need.length;i+=100)parts.push(need.slice(i,i+100));
+ await Promise.all(parts.map(async p=>{const o=await th(kind,key,p);for(const k in o)if(o[k])TH[kind+':'+k]=o[k];thFill()}))}
+// friends: one shared, live list. Pages repaint as batches land.
+let FM=new Map(),FRP=null,FDONE=false,FUID=null,FERR='';
+function friendsReset(uid){if(FUID===uid)return;FUID=uid;FULLT=0;FM=new Map();FR=[];FDONE=false;FERR='';FRP=null;PREV=null;RC=[];RQ=[];CV=[];CVC=null;CID=null;AV={};SWR.clear()}
+function streamFriends(){if(FRP)return FRP;const uid=FUID;FERR='';
+ FULLT=Date.now();
+ return FRP=stream('friends',{},e=>{if(uid!==FUID)return;
+  if(e.error){FERR=e.error}
+  else{for(const f of e.friends||[])if(!e.cached||!FM.has(f.id))FM.set(f.id,f);
+   if(e.done){FDONE=true;if(e.complete&&e.ids){const k=new Set(e.ids);for(const i of FM.keys())if(!k.has(i))FM.delete(i)}}}
+  setFriends([...FM.values()]);paintSoon()}).finally(()=>{if(uid===FUID){FRP=null;paintSoon()}})}
+let PAINT=0;
+const paintSoon=()=>{PAINT||(PAINT=setTimeout(()=>{PAINT=0;paintFriends()},60))};
+function paintFriends(){
+ const h=$('#fr');if(h){h.innerHTML=FR.length?frs(FR):FERR?esc(FERR):FRP?'Loading…':frs(FR)}
+ const fo=$('#fo');if(fo&&FR.length)fo.textContent=FR.filter(f=>f.status==2&&!f.stale).length+' / '+FR.length+(FRP&&!FDONE?'…':'');
+ const fl=$('#fl');if(fl){if(FR.length)renderFriends();else fl.innerHTML=FERR?esc(FERR):FRP?'Loading…':'<small>No friends found</small>'}
+ if(tab=='game'&&cur)drawGameFriends(cur.place)}
 // rb(url, body?, method?) -> any roblox.com API through the backend, which adds the cookie and CSRF token.
 const rb=(url,body,method)=>api('rbx',{url,body,method:method||(body?'POST':'GET')});
 const guard=async(p,ok)=>{const r=await p;r.error?toast(r.error):ok&&toast(ok);return r};
@@ -1858,14 +2278,15 @@ function avCat(c){AVCAT=c;AVT=AVC[c][0]||c;avChips();avTab()}
 function avSub(t){AVT=t;avChips();avTab()}
 function avTab(){const w=$('#ward'),m=$('#wmore');if(m)m.style.display='none';if($('#wq'))$('#wq').value='';
  if(AVT=='Outfits'){w.innerHTML='<small>Loading…</small>';outfits()}else{w.innerHTML='<small>Loading…</small>';wardrobe(true)}}
-async function avLoad(keep){if(!keep)avBusy(1);bust();
- AV=await rb(AVU+'avatar');
- if(AV.error){$('#worn')&&($('#worn').innerHTML=avErr(AV.error));return}
- const A=AV.assets||[];WN=new Set(A.map(a=>a.id));const t=await th('assets','assetIds',A.map(a=>a.id));
- $('#worn')&&($('#worn').innerHTML=A.map(a=>`<div class=tile onclick="unwear(${a.id})" title="Click to take off"><img src="${esc(t[a.id]||'')}"><b>${esc(a.name)}</b><small>${esc(atype(a))} - click to remove</small></div>`).join('')||'<small>Nothing worn</small>');
+function drawWorn(){const A=AV.assets||[];WN=new Set(A.map(a=>a.id));
+ $('#worn')&&($('#worn').innerHTML=A.map(a=>`<div class=tile onclick="unwear(${a.id})" title="Click to take off">${thImg('assets',a.id)}<b>${esc(a.name)}</b><small>${esc(atype(a))} - click to remove</small></div>`).join('')||'<small>Nothing worn</small>');
  $('#avmeta')&&($('#avmeta').innerHTML=`<span class=pill>${esc(AV.playerAvatarType||'')}</span><span class=pill>${A.length} items worn</span>`);
- if(keep){avMark();return}
- drawAvOpts();avChips();avTab()}
+ lazyTh('assets','assetIds',A.map(a=>a.id))}
+async function avLoad(keep){if(!keep)avBusy(1);bust();
+ const had=!keep&&AV.assets;if(had){drawWorn();drawAvOpts();avChips();avTab()}else if(!keep){avChips();avTab()}
+ const a=await rb(AVU+'avatar');
+ if(a.error){if(!had){AV=a;$('#worn')&&($('#worn').innerHTML=avErr(a.error))}return}
+ AV=a;drawWorn();avMark();if(!keep)drawAvOpts()}
 async function drawAvOpts(){const rules=await rb(AVU+'avatar-rules'),sc=rules.scales||{},cur=AV.scales||{},el=$('#avopt');if(!el)return;
  const defs={height:{min:.9,max:1.05,increment:.01},width:{min:.7,max:1,increment:.01},head:{min:.95,max:1,increment:.01},depth:{min:.7,max:1,increment:.01},proportion:{min:0,max:1,increment:.01},bodyType:{min:0,max:1,increment:.01}};
  el.innerHTML=`<div class=row>Avatar type <button class="btn${AV.playerAvatarType=='R6'?'':' alt'} sm" onclick="avType('R6')">R6</button><button class="btn${AV.playerAvatarType=='R15'?'':' alt'} sm" onclick="avType('R15')">R15</button></div><div style="margin-top:8px">${Object.keys(defs).map(k=>{const d={...defs[k],...(sc[k]||{})},v=cur[k]??d.max;return `<label style="display:flex;gap:8px;align-items:center;margin:4px 0"><span style="width:84px">${k}</span><input type=range data-s=${k} min=${d.min} max=${d.max} step=${d.increment} value="${v}" oninput="this.nextElementSibling.textContent=this.value" style="flex:1;padding:0"><span style="width:38px">${v}</span></label>`}).join('')}<button class=btn onclick="applyScales()">Apply scales</button></div>`}
@@ -1898,20 +2319,23 @@ async function wearBundle(id,nm){
 async function wardBundles(reset){
  let r=await rb(`https://catalog.roblox.com/v1/users/${S.user.id}/bundles?limit=100&sortOrder=Desc${WC?'&cursor='+encodeURIComponent(WC):''}`);
  if(r.error&&!WC)r=await rb(`https://catalog.roblox.com/v1/users/${S.user.id}/bundles/1?limit=100&sortOrder=Desc`);
+ if(AVT!='Bundles'||!$('#ward'))return;
  if(r.error){$('#ward').innerHTML=avErr(r.error);return}
- const l=r.data||[];WC=r.nextPageCursor||'';const im=await th('bundles/thumbnails','bundleIds',l.map(x=>x.id));
- const html=l.map(x=>`<div class=tile onclick="wearBundle(${x.id})"><img src="${esc(im[x.id]||'')}"><b>${esc(x.name)}</b><small>Bundle - click to wear</small></div>`).join('');
+ const l=r.data||[];WC=r.nextPageCursor||'';
+ const html=l.map(x=>`<div class=tile onclick="wearBundle(${x.id})">${thImg('bundles/thumbnails',x.id)}<b>${esc(x.name)}</b><small>Bundle - click to wear</small></div>`).join('');
  if(reset)$('#ward').innerHTML=html||'<small>No bundles owned</small>';else $('#ward').insertAdjacentHTML('beforeend',html);
- const m=$('#wmore');m&&(m.style.display=WC?'inline-block':'none');wfilter()}
+ const m=$('#wmore');m&&(m.style.display=WC?'inline-block':'none');wfilter();lazyTh('bundles/thumbnails','bundleIds',l.map(x=>x.id))}
 async function avType(t){avResult(await rb(AVU+'avatar/set-player-avatar-type',{playerAvatarType:t}),'Switched to '+t)}
 async function wardrobe(reset=true){if(reset){WC='';WL=[]}const t=AVT;if(!t)return;if(t=='Bundles')return wardBundles(reset);if(t=='Outfits')return;
- const r=await rb(`https://inventory.roblox.com/v2/users/${S.user.id}/inventory?assetTypes=${t}&limit=50&sortOrder=Desc${WC?'&cursor='+encodeURIComponent(WC):''}`);
+ const url=`https://inventory.roblox.com/v2/users/${S.user.id}/inventory?assetTypes=${t}&limit=50&sortOrder=Desc${WC?'&cursor='+encodeURIComponent(WC):''}`;
+ if(reset)return swr(url,r=>{if(AVT==t&&$('#ward'))drawWard(t,r,true)});
+ const r=await rb(url);if(AVT==t&&$('#ward'))drawWard(t,r,false)}
+function drawWard(t,r,reset){if(reset)WL=[];
  if(r.error){$('#ward').innerHTML=avErr(r.error);return}
  const l=r.data||[],base=WL.length;WC=r.nextPageCursor||'';WL=WL.concat(l.map(x=>({id:x.assetId,name:x.assetName,type:t})));
- const im=await th('assets','assetIds',l.map(x=>x.assetId));
- const html=l.map((x,i)=>{const on=WN.has(x.assetId);return `<div class="tile${on?' on':''}" data-id="${x.assetId}" onclick="wearI(${base+i})"><img src="${esc(im[x.assetId]||'')}"><b>${esc(x.assetName)}</b><small>${on?'✓ Worn':'Wear'}</small></div>`}).join('');
+ const html=l.map((x,i)=>{const on=WN.has(x.assetId);return `<div class="tile${on?' on':''}" data-id="${x.assetId}" onclick="wearI(${base+i})">${thImg('assets',x.assetId)}<b>${esc(x.assetName)}</b><small>${on?'✓ Worn':'Wear'}</small></div>`}).join('');
  if(reset)$('#ward').innerHTML=html||'<small>You do not own anything in this category</small>';else $('#ward').insertAdjacentHTML('beforeend',html);
- const m=$('#wmore');m&&(m.style.display=WC?'inline-block':'none');wfilter()}
+ const m=$('#wmore');m&&(m.style.display=WC?'inline-block':'none');wfilter();lazyTh('assets','assetIds',l.map(x=>x.assetId))}
 const wfilter=()=>{const q=($('#wq')&&$('#wq').value||'').toLowerCase();document.querySelectorAll('#ward .tile').forEach(e=>e.style.display=e.textContent.toLowerCase().includes(q)?'':'none')};
 const wearI=i=>{const x=WL[i];x&&wear(x.id,x.type,x.name)};
 async function wear(id,type,nm){if(WN.has(id))return unwear(id);
@@ -1922,10 +2346,11 @@ async function wear(id,type,nm){if(WN.has(id))return unwear(id);
  return avSave([...keep,{id}],(nm||'Item')+' worn')}
 const unwear=id=>avSave((AV.assets||[]).filter(a=>a.id!=id),'Taken off');
 const unwearAcc=()=>avSave((AV.assets||[]).filter(a=>!isAcc(atype(a))),'Accessories removed');
-async function outfits(){const o=await rb(AVU+`users/${S.user.id}/outfits?itemsPerPage=50&isEditable=true`);if(AVT!='Outfits'||!$('#ward'))return;
+async function outfits(){return swr(AVU+`users/${S.user.id}/outfits?itemsPerPage=50&isEditable=true`,drawOutfits)}
+function drawOutfits(o){if(AVT!='Outfits'||!$('#ward'))return;
  if(o.error){$('#ward').innerHTML=avErr(o.error);return}
- OL=o.data||[];const ot=await th('users/outfits','userOutfitIds',OL.map(x=>x.id));
- $('#ward').innerHTML=OL.map((x,i)=>`<div class=tile><img src="${esc(ot[x.id]||'')}" onclick="wearOutfit(${x.id})"><b>${esc(x.name)}</b><div class=row style="gap:4px;justify-content:center"><button class="btn sm" onclick="wearOutfit(${x.id})">Wear</button><button class="btn alt sm" title=Rename onclick="renOutfit(${i})">&#9998;</button><button class="btn alt sm" title=Delete onclick="delOutfit(${i})">&#128465;</button></div></div>`).join('')||'<small>No outfits yet</small>'}
+ OL=o.data||[];
+ $('#ward').innerHTML=OL.map((x,i)=>`<div class=tile>${thImg('users/outfits',x.id,`onclick="wearOutfit(${x.id})"`)}<b>${esc(x.name)}</b><div class=row style="gap:4px;justify-content:center"><button class="btn sm" onclick="wearOutfit(${x.id})">Wear</button><button class="btn alt sm" title=Rename onclick="renOutfit(${i})">&#9998;</button><button class="btn alt sm" title=Delete onclick="delOutfit(${i})">&#128465;</button></div></div>`).join('')||'<small>No outfits yet</small>';lazyTh('users/outfits','userOutfitIds',OL.map(x=>x.id))}
 // Wear a saved outfit. Roblox's direct "wear" call can succeed without changing anything (or reject the whole outfit over one
 // unavailable item), so the result is verified against the live avatar and, if needed, the outfit is rebuilt item by item.
 async function wearOutfit(id){
@@ -2061,9 +2486,8 @@ async function cat(){const free=$('#cf').checked,q=$('#cq').value.trim();$('#cat
  let data;try{data=await catSearch(q,$('#cc').value,free)}catch(e){return $('#cat').innerHTML=`${esc(e.message)}<div class=row style="margin-top:8px"><button class="btn alt sm" onclick="open_('https://www.roblox.com/catalog?Keyword='+encodeURIComponent($('#cq').value))">Search on roblox.com instead</button></div>`}
  CAT=data.map(x=>{if(x.price==null&&x.priceStatus=='Free')x.price=0;return x}).filter(x=>!free||x.price===0);
  const ids=t=>CAT.filter(x=>x.itemType==t).map(x=>x.id);
- const [ta,tb]=await Promise.all([th('assets','assetIds',ids('Asset')),th('bundles/thumbnails','bundleIds',ids('Bundle'))]);
- $('#cat').innerHTML=CAT.map((x,i)=>{const bun=x.itemType=='Bundle',im=(bun?tb:ta)[x.id]||'',pr=x.price==null?(x.priceStatus=='NoResellers'?'No resellers':'Off sale'):x.price?'R$ '+x.price:'Free';
-  return `<div class=tile><img src="${esc(im)}" onclick="open_('https://www.roblox.com/${bun?'bundles':'catalog'}/${x.id}')"><b>${esc(x.name)}</b><small>${pr} · ${esc(x.creatorName||'')}</small>${buyable(x)?`<button class="btn sm" onclick="buy(${i})">Buy</button>`:''}${bun?`<button class="btn alt sm" onclick="wearBundle(${x.id})">Wear</button>`:''}</div>`}).join('')||'<small>No results</small>'}
+ $('#cat').innerHTML=CAT.map((x,i)=>{const bun=x.itemType=='Bundle',pr=x.price==null?(x.priceStatus=='NoResellers'?'No resellers':'Off sale'):x.price?'R$ '+x.price:'Free';
+  return `<div class=tile>${thImg(bun?'bundles/thumbnails':'assets',x.id,`onclick="open_('https://www.roblox.com/${bun?'bundles':'catalog'}/${x.id}')"`)}<b>${esc(x.name)}</b><small>${pr} · ${esc(x.creatorName||'')}</small>${buyable(x)?`<button class="btn sm" onclick="buy(${i})">Buy</button>`:''}${bun?`<button class="btn alt sm" onclick="wearBundle(${x.id})">Wear</button>`:''}</div>`}).join('')||'<small>No results</small>';lazyTh('assets','assetIds',ids('Asset'));lazyTh('bundles/thumbnails','bundleIds',ids('Bundle'))}
 async function buy(i){const x=CAT[i];if(!x)return;
  const bun=x.itemType=='Bundle',sellers=[],addS=v=>{v=Number(v);if(v>0&&!sellers.includes(v))sellers.push(v)};
  let pid=x.productId,price=x.price,sale=true;
@@ -2102,56 +2526,55 @@ async function fillUsers(list){const need=list.filter(f=>!(f.name&&f.displayName
  return list.map(f=>{const x=nm[f.id]||{};return{id:f.id,name:f.name||x.name||'',display:f.displayName||x.displayName||f.name||x.name||('User '+f.id)}})}
 async function thumbMap(kind,ids,q){const m={};for(let i=0;i<ids.length;i+=100){const r=await hsx('https://thumbnails.roblox.com/v1/'+kind+'?'+q+'='+ids.slice(i,i+100).join(',')+'&returnPolicy=PlaceHolder&size=150x150&format=Png');(r.data||[]).forEach(x=>m[x.targetId]=x.imageUrl)}return m}
 const psec=(t,h)=>h?`<div class=card><b>${t}</b><div style="margin-top:8px">${h}</div></div>`:'';
-async function prof(pid){const box=$('#pf');if(!box)return;box.innerHTML='Looking up…';let id=pid;
+let PSEQ=0;
+async function prof(pid){const box=$('#pf');if(!box)return;const seq=++PSEQ;box.innerHTML='Looking up…';let id=pid;
+ const live=()=>seq==PSEQ&&!!$('#pfh');
  if(!id){const nm=($('#pu').value||'').trim();if(!nm)return box.innerHTML='Type a username first';
-  const r=await rb('https://users.roblox.com/v1/usernames/users',{usernames:[nm],excludeBannedUsers:false}),u0=r.data&&r.data[0];if(!u0)return box.innerHTML='User not found';id=u0.id}
+  const r=await rb('https://users.roblox.com/v1/usernames/users',{usernames:[nm],excludeBannedUsers:false}),u0=r.data&&r.data[0];if(seq!=PSEQ)return;if(!u0)return box.innerHTML='User not found';id=u0.id}
  PCUR=id;const me=S.user&&S.user.id==id,U='https://users.roblox.com/v1/users/'+id,F='https://friends.roblox.com/v1/users/'+id;
- const [i,fc,fo,fi,pr,av,hs,gr,fl,cg,fg,wr,rbd,sl,bd,st]=await Promise.all([
-  hsx(U),hsx(F+'/friends/count'),hsx(F+'/followers/count'),hsx(F+'/followings/count'),
-  S.connected?hsx('https://presence.roblox.com/v1/presence/users',{userIds:[id]}):{},
-  hsx('https://thumbnails.roblox.com/v1/users/avatar?userIds='+id+'&size=420x420&format=Png'),
-  hsx(U+'/username-history?limit=25&sortOrder=Desc'),
-  hsx('https://groups.roblox.com/v2/users/'+id+'/groups/roles'),
-  allFr(id),
-  hsx('https://games.roblox.com/v2/users/'+id+'/games?accessFilter=Public&limit=12&sortOrder=Desc'),
-  hsx('https://games.roblox.com/v2/users/'+id+'/favorite/games?accessFilter=2&limit=12&sortOrder=Desc'),
-  hsx('https://avatar.roblox.com/v1/users/'+id+'/avatar'),
-  hsx('https://accountinformation.roblox.com/v1/users/'+id+'/roblox-badges'),
-  hsx('https://accountinformation.roblox.com/v1/users/'+id+'/promotion-channels'),
-  hsx('https://badges.roblox.com/v1/users/'+id+'/badges?limit=12&sortOrder=Desc'),
-  S.connected&&!me?hsx('https://friends.roblox.com/v1/users/'+S.user.id+'/friends/statuses?userIds='+id):{}]);
- if(i.error||!i.name)return box.innerHTML=esc(i.error||'User not found');
+ const i=await hsx(U);if(seq!=PSEQ||!$('#pf'))return;if(i.error||!i.name)return box.innerHTML=esc(i.error||'User not found');
  const pu=$('#pu');if(pu)pu.value=i.name;
- const frl=await fillUsers(Array.isArray(fl)?fl:[]);
- const mine=S.connected&&!me?(FR.length?FR:await loadFriends()):[],mset=new Set(mine.map(f=>f.id)),mut=frl.filter(f=>mset.has(f.id));
- const exp=(cg.data||[]).filter(x=>x.rootPlace&&x.rootPlace.id),fav=(fg.data||[]).filter(x=>x.rootPlace&&x.rootPlace.id),wa=(wr.assets||[]);
- const [fth,gth,ath]=await Promise.all([thumbMap('users/avatar-headshot',frl.map(f=>f.id),'userIds'),thumbMap('games/icons',[...new Set([...exp,...fav].map(x=>x.id))],'universeIds'),thumbMap('assets',wa.map(a=>a.id),'assetIds')]);
- const p=((pr.userPresences||[])[0])||{},stt=((st.data||[])[0]||{}).status||'',isF=!!(S.connected&&!me&&(stt=='Friends'||FR.some(f=>f.id==id)));
- const lsr=(await api('lastseen',{id:id}))||{};
+ box.innerHTML=`<div class=card id=pfh><div class=row style="align-items:flex-start;gap:20px"><img id=pfimg style="width:220px;min-height:220px"><div style="flex:1;min-width:260px"><h2 style="margin:0">${esc(i.displayName)}${i.hasVerifiedBadge?' ✔':''}</h2><small>@${esc(i.name)} · joined ${esc((i.created||'').slice(0,10))} · ID ${id}</small>${i.isBanned?'<small style="color:#e5484d">⛔ This account is banned</small>':''}<div id=pfwhere></div>${i.description?`<p style="white-space:pre-wrap">${esc(i.description)}</p>`:'<small>No about text</small>'}
+  <span class=stat><b id=pffc>…</b>friends</span><span class=stat><b id=pffo>…</b>followers</span><span class=stat><b id=pffi>…</b>following</span>${S.connected&&!me?'<span class=stat><b id=pfmu>…</b>mutual</span>':''}<small id=pfpast style="margin-top:8px"></small><div id=pfsl></div><div id=pfrb></div><div class=row id=pfacts style="margin-top:12px"></div></div></div></div>`
+  +['wear','exp','fav','grp','mut','fr','bad'].map(k=>`<div id=pf_${k}></div>`).join('');
+ const set=(k,h)=>{if(live()){const e=$('#'+k);e&&(e.innerHTML=h)}};
+ const count=(k,path)=>hsx(F+path).then(r=>{set(k,r.count??'—');return r.count});
+ const fcP=count('pffc','/friends/count');count('pffo','/followers/count');count('pffi','/followings/count');
+ hsx('https://thumbnails.roblox.com/v1/users/avatar?userIds='+id+'&size=420x420&format=Png').then(a=>{if(live()&&a.data&&a.data[0])$('#pfimg').src=a.data[0].imageUrl});
+ (async()=>{
+  const [pr,st,ls]=await Promise.all([S.connected?hsx('https://presence.roblox.com/v1/presence/users',{userIds:[id]}):{},S.connected&&!me?hsx('https://friends.roblox.com/v1/users/'+S.user.id+'/friends/statuses?userIds='+id):{},api('lastseen',{id})]);
+  const p=((pr.userPresences||[])[0])||{},stt=((st.data||[])[0]||{}).status||'',isF=!!(S.connected&&!me&&(stt=='Friends'||FR.some(f=>f.id==id)));
   const where=p.userPresenceType==2?'🟢 In game'+(p.lastLocation?': <b>'+esc(p.lastLocation)+'</b>':''):p.userPresenceType==1?'🔵 Online':p.userPresenceType==3?'🟠 In Studio':S.connected?'⚫ Offline'+(p.lastOnline?' · last online '+esc(new Date(p.lastOnline).toLocaleString()):''):'';
- const pasts=(hs.data||[]).map(x=>esc(x.name)).join(' · '),sls=Object.entries(sl&&!sl.error?sl:{}).filter(([k,v])=>typeof v=='string'&&v).map(([k,v])=>`<span class=stat style="margin-right:14px"><b style="font-size:13px">${esc(v)}</b>${esc(k)}</span>`).join('');
- const rbs=(Array.isArray(rbd)?rbd:[]).map(x=>`<img title="${esc(x.name)}" src="${esc(x.imageUrl||'')}" style="width:40px;height:40px;margin-right:6px">`).join('');
- const lr=lsr.rec;let lsl='';if(lr&&lr.t&&!(p.userPresenceType>0)){lsl=`<small style="display:block;margin-top:2px">Last online <b>${agoS(lr.t)}</b> (${esc(new Date(lr.t*1000).toLocaleString())})${lr.ing&&lr.g?' - was playing <b>'+esc(lr.g)+'</b>':''}</small>`+(lr.g&&!lr.ing?`<small style="display:block">Last game seen: <b>${esc(lr.g)}</b>${lr.gt?' - '+agoS(lr.gt):''}</small>`:'')}
+  const lr=(ls||{}).rec;let lsl='';if(lr&&lr.t&&!(p.userPresenceType>0)){lsl=`<small style="display:block;margin-top:2px">Last online <b>${agoS(lr.t)}</b> (${esc(new Date(lr.t*1000).toLocaleString())})${lr.ing&&lr.g?' - was playing <b>'+esc(lr.g)+'</b>':''}</small>`+(lr.g&&!lr.ing?`<small style="display:block">Last game seen: <b>${esc(lr.g)}</b>${lr.gt?' - '+agoS(lr.gt):''}</small>`:'')}
+  set('pfwhere',(where?`<p style="margin:8px 0">${where}</p>`:'')+lsl);
   let acts='';
- if(S.connected&&!me){
-  if(isF)acts+=`<span class=badge style="background:var(--green);margin:0 8px 0 0">✓ Friends</span><button class="btn alt" onclick="chatWith(${id})">💬 Message</button>`;
-  else if(stt=='RequestSent')acts+=`<button class="btn alt" disabled>Request sent</button>`;
-  else if(stt=='RequestReceived')acts+=`<button class=btn onclick="guard(rb('https://friends.roblox.com/v1/users/${id}/accept-friend-request',{}),'Friend request accepted').then(()=>prof(${id}))">Accept request</button>`;
-  else acts+=`<button class=btn onclick="guard(rb('https://friends.roblox.com/v1/users/${id}/request-friend',{}),'Request sent').then(()=>prof(${id}))">Add friend</button>`;
-  if(isF&&p.userPresenceType==2&&p.rootPlaceId)acts+=`<button class="btn play" style="padding:9px 22px" onclick="pl(${p.rootPlaceId},'${esc(p.gameId||'')}')">Join in Sober</button>`;
-  acts+=`<button class="btn alt" onclick="guard(rb('https://friends.roblox.com/v1/users/${id}/follow',{}),'Following')">Follow</button>`;
- }
- acts+=`<button class="btn alt" onclick="open_('https://www.roblox.com/users/${id}/profile')">Open on roblox.com</button><button class="btn alt" onclick="copy('https://www.roblox.com/users/${id}/profile')">Copy link</button>`;
- box.innerHTML=`<div class=card><div class=row style="align-items:flex-start;gap:20px"><img src="${esc(av.data&&av.data[0]?av.data[0].imageUrl:'')}" style="width:220px"><div style="flex:1;min-width:260px"><h2 style="margin:0">${esc(i.displayName)}${i.hasVerifiedBadge?' ✔':''}</h2><small>@${esc(i.name)} · joined ${esc((i.created||'').slice(0,10))} · ID ${id}</small>${i.isBanned?'<small style="color:#e5484d">⛔ This account is banned</small>':''}${where?`<p style="margin:8px 0">${where}</p>`:''}${lsl}${i.description?`<p style="white-space:pre-wrap">${esc(i.description)}</p>`:'<small>No about text</small>'}
- <span class=stat><b>${fc.count??'—'}</b>friends</span><span class=stat><b>${fo.count??'—'}</b>followers</span><span class=stat><b>${fi.count??'—'}</b>following</span>${S.connected&&!me?`<span class=stat><b>${mut.length}</b>mutual</span>`:''}${pasts?`<small style="margin-top:8px">Past usernames: ${pasts}</small>`:''}${sls?`<div style="margin-top:8px">${sls}</div>`:''}${rbs?`<div style="margin-top:8px">${rbs}</div>`:''}
- <div class=row style="margin-top:12px">${acts}</div></div></div></div>`
- +psec('Currently wearing ('+wa.length+')',wa.length?`<div style="display:flex;flex-wrap:wrap;gap:10px">${wa.map(a=>`<div style="width:84px;text-align:center;cursor:pointer" title="${esc(a.name)}" onclick="open_('https://www.roblox.com/catalog/${a.id}')"><img loading=lazy src="${esc(ath[a.id]||'')}" style="width:72px;height:72px;border-radius:var(--radius);background:#ffffff0d"><small style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(a.name)}</small></div>`).join('')}</div>`:'')
- +psec('Experiences made by '+esc(i.displayName)+' ('+exp.length+')',exp.length?`<div class=rs>${exp.map(x=>tile({place:x.rootPlace.id,name:x.name,icon:gth[x.id]},(x.placeVisits||0).toLocaleString()+' visits')).join('')}</div>`:'')
- +psec('Favorite experiences',fav.length?`<div class=rs>${fav.map(x=>tile({place:x.rootPlace.id,name:x.name,icon:gth[x.id]},'')).join('')}</div>`:'')
- +psec('Groups ('+(gr.data||[]).length+')',(gr.data||[]).length?`<table>${gr.data.map(x=>`<tr><td><b>${esc((x.group||{}).name)}</b>${(x.group||{}).hasVerifiedBadge?' ✔':''}<small style="margin:0">${esc((x.role||{}).name||'')}</small></td><td style="text-align:right"><small style="margin:0">${((x.group||{}).memberCount||0).toLocaleString()} members</small></td><td style="text-align:right"><button class="btn alt sm" onclick="open_('https://www.roblox.com/groups/${(x.group||{}).id}')">Open</button></td></tr>`).join('')}</table>`:'')
- +(mut.length?psec('Mutual friends ('+mut.length+')',`<div style="display:flex;flex-wrap:wrap;gap:12px">${mut.map(f=>`<div class=fr onclick="prof(${f.id})" title="@${esc(f.name)}"><div class=ava><img loading=lazy src="${esc(fth[f.id]||'')}"></div><b>${esc(f.display)}</b><small>@${esc(f.name)}</small></div>`).join('')}</div>`):'')
- +psec('Friends ('+frl.length+(fc.count>frl.length?' of '+fc.count:'')+')',frl.length?`<div style="display:flex;flex-wrap:wrap;gap:12px;max-height:320px;overflow:auto">${frl.map(f=>`<div class=fr onclick="prof(${f.id})" title="@${esc(f.name)}"><div class=ava><img loading=lazy src="${esc(fth[f.id]||'')}"></div><b>${esc(f.display)}</b><small>@${esc(f.name)}</small></div>`).join('')}</div>`:'')
- +((bd.data||[]).length?psec('Recent badges',`<small>${bd.data.map(x=>esc(x.name)).join(' · ')}</small>`):'')}
+  if(S.connected&&!me){
+   if(isF)acts+=`<span class=badge style="background:var(--green);margin:0 8px 0 0">✓ Friends</span><button class="btn alt" onclick="chatWith(${id})">💬 Message</button>`;
+   else if(stt=='RequestSent')acts+=`<button class="btn alt" disabled>Request sent</button>`;
+   else if(stt=='RequestReceived')acts+=`<button class=btn onclick="guard(rb('https://friends.roblox.com/v1/users/${id}/accept-friend-request',{}),'Friend request accepted').then(()=>prof(${id}))">Accept request</button>`;
+   else acts+=`<button class=btn onclick="guard(rb('https://friends.roblox.com/v1/users/${id}/request-friend',{}),'Request sent').then(()=>prof(${id}))">Add friend</button>`;
+   if(isF&&p.userPresenceType==2&&p.rootPlaceId)acts+=`<button class="btn play" style="padding:9px 22px" onclick="pl(${p.rootPlaceId},'${esc(p.gameId||'')}')">Join in Sober</button>`;
+   acts+=`<button class="btn alt" onclick="guard(rb('https://friends.roblox.com/v1/users/${id}/follow',{}),'Following')">Follow</button>`;
+  }
+  set('pfacts',acts+`<button class="btn alt" onclick="open_('https://www.roblox.com/users/${id}/profile')">Open on roblox.com</button><button class="btn alt" onclick="copy('https://www.roblox.com/users/${id}/profile')">Copy link</button>`)})();
+ hsx(U+'/username-history?limit=25&sortOrder=Desc').then(hs=>{const t=(hs.data||[]).map(x=>esc(x.name)).join(' · ');set('pfpast',t?'Past usernames: '+t:'')});
+ hsx('https://accountinformation.roblox.com/v1/users/'+id+'/promotion-channels').then(sl=>set('pfsl',Object.entries(sl&&!sl.error?sl:{}).filter(([k,v])=>typeof v=='string'&&v).map(([k,v])=>`<span class=stat style="margin-right:14px"><b style="font-size:13px">${esc(v)}</b>${esc(k)}</span>`).join('')));
+ hsx('https://accountinformation.roblox.com/v1/users/'+id+'/roblox-badges').then(b=>set('pfrb',(Array.isArray(b)?b:[]).map(x=>`<img title="${esc(x.name)}" src="${esc(x.imageUrl||'')}" style="width:40px;height:40px;margin-right:6px">`).join('')));
+ hsx('https://avatar.roblox.com/v1/users/'+id+'/avatar').then(wr=>{const wa=wr.assets||[];if(!wa.length||!live())return;
+  set('pf_wear',psec('Currently wearing ('+wa.length+')',`<div style="display:flex;flex-wrap:wrap;gap:10px">${wa.map(a=>`<div style="width:84px;text-align:center;cursor:pointer" title="${esc(a.name)}" onclick="open_('https://www.roblox.com/catalog/${a.id}')">${thImg('assets',a.id,'style="width:72px;height:72px;border-radius:var(--radius);background:#ffffff0d"')}<small style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(a.name)}</small></div>`).join('')}</div>`));
+  lazyTh('assets','assetIds',wa.map(a=>a.id))});
+ const games=(url,key,title,sub)=>hsx(url).then(async r=>{const l=(r.data||[]).filter(x=>x.rootPlace&&x.rootPlace.id);if(!l.length)return;
+  const draw=ic=>set(key,psec(title(l.length),`<div class=rs>${l.map(x=>tile({place:x.rootPlace.id,name:x.name,icon:ic[x.id]},sub(x))).join('')}</div>`));
+  draw({});draw(await thumbMap('games/icons',l.map(x=>x.id),'universeIds'))});
+ games('https://games.roblox.com/v2/users/'+id+'/games?accessFilter=Public&limit=12&sortOrder=Desc','pf_exp',n=>'Experiences made by '+esc(i.displayName)+' ('+n+')',x=>(x.placeVisits||0).toLocaleString()+' visits');
+ games('https://games.roblox.com/v2/users/'+id+'/favorite/games?accessFilter=2&limit=12&sortOrder=Desc','pf_fav',()=>'Favorite experiences',()=>'');
+ hsx('https://groups.roblox.com/v2/users/'+id+'/groups/roles').then(gr=>{const l=gr.data||[];if(l.length)set('pf_grp',psec('Groups ('+l.length+')',`<table>${l.map(x=>`<tr><td><b>${esc((x.group||{}).name)}</b>${(x.group||{}).hasVerifiedBadge?' ✔':''}<small style="margin:0">${esc((x.role||{}).name||'')}</small></td><td style="text-align:right"><small style="margin:0">${((x.group||{}).memberCount||0).toLocaleString()} members</small></td><td style="text-align:right"><button class="btn alt sm" onclick="open_('https://www.roblox.com/groups/${(x.group||{}).id}')">Open</button></td></tr>`).join('')}</table>`))});
+ hsx('https://badges.roblox.com/v1/users/'+id+'/badges?limit=12&sortOrder=Desc').then(bd=>{if((bd.data||[]).length)set('pf_bad',psec('Recent badges',`<small>${bd.data.map(x=>esc(x.name)).join(' · ')}</small>`))});
+ const people=l=>l.map(f=>`<div class=fr onclick="prof(${f.id})" title="@${esc(f.name)}"><div class=ava>${thImg('users/avatar-headshot',f.id)}</div><b>${esc(f.display)}</b><small>@${esc(f.name)}</small></div>`).join('');
+ (async()=>{const [fl,tot]=await Promise.all([allFr(id),fcP]);if(!live())return;const frl=await fillUsers(fl);if(!live())return;
+  if(frl.length){set('pf_fr',psec('Friends ('+frl.length+(tot>frl.length?' of '+tot:'')+')',`<div style="display:flex;flex-wrap:wrap;gap:12px;max-height:320px;overflow:auto">${people(frl)}</div>`));lazyTh('users/avatar-headshot','userIds',frl.map(f=>f.id))}
+  if(!S.connected||me)return;const mine=FDONE?FR:await loadFriends(),mset=new Set(mine.map(f=>f.id)),mut=frl.filter(f=>mset.has(f.id));set('pfmu',mut.length);
+  if(mut.length){set('pf_mut',psec('Mutual friends ('+mut.length+')',`<div style="display:flex;flex-wrap:wrap;gap:12px">${people(mut)}</div>`));thFill()}})()}
 // ---- roblox settings
 const PRIV=[['Who can chat with me (app)','app-chat-privacy','appChatPrivacy',['NoOne','Friends','Everyone']],['Who can chat with me (in experience)','game-chat-privacy','gameChatPrivacy',['NoOne','Friends','Everyone']],['Who can see my inventory','inventory-privacy','inventoryPrivacy',['NoOne','Friends','FriendsAndFollowing','AllUsers']]];
 async function privLoad(){let h='';for(const [n,u,k,o] of PRIV){const r=await rb('https://accountsettings.roblox.com/v1/'+u),v=r[k];
@@ -2160,10 +2583,12 @@ async function privLoad(){let h='';for(const [n,u,k,o] of PRIV){const r=await rb
 const saveAbout=()=>guard(rb('https://users.roblox.com/v1/description',{description:$('#about').value}),'About saved');
 const saveDn=()=>guard(rb(`https://users.roblox.com/v1/users/${S.user.id}/display-names`,{newDisplayName:$('#dn').value},'PATCH'),'Display name changed');
 // ---- messages
-async function loadMsgs(reset){if(reset){MP=0;$('#msg').innerHTML=''}const r=await rb(`https://privatemessages.roblox.com/v1/messages?pageNumber=${MP}&pageSize=25&messageTab=${MT}`);const el=$('#msg');if(!el)return;
- if(r.error){el.innerHTML=esc(r.error);return}
- const html=(r.collection||[]).map(m=>`<details><summary>${m.isRead?'':'● '}<b>${esc(m.subject)}</b> — ${esc(MT=='Sent'?(m.recipient&&m.recipient.displayName):(m.sender&&m.sender.displayName))} <small style="display:inline">${(m.created||'').slice(0,10)}</small></summary><p>${esc(m.body)}</p></details>`).join('');
- el.insertAdjacentHTML('beforeend',html);if(MP==0&&!html)el.innerHTML='<small>Nothing here</small>';MP++;const mm=$('#mm');mm&&(mm.style.display=MP<(r.totalPages||0)?'inline-block':'none')}
+async function loadMsgs(reset){const tb=MT,url=p=>`https://privatemessages.roblox.com/v1/messages?pageNumber=${p}&pageSize=25&messageTab=${tb}`;
+ const draw=(r,first)=>{const el=$('#msg');if(!el||tb!=MT)return;if(r.error){el.innerHTML=esc(r.error);return}
+  const html=(r.collection||[]).map(m=>`<details><summary>${m.isRead?'':'● '}<b>${esc(m.subject)}</b> — ${esc(tb=='Sent'?(m.recipient&&m.recipient.displayName):(m.sender&&m.sender.displayName))} <small style="display:inline">${(m.created||'').slice(0,10)}</small></summary><p>${esc(m.body)}</p></details>`).join('');
+  if(first){el.innerHTML=html||'<small>Nothing here</small>';MP=1}else{el.insertAdjacentHTML('beforeend',html);MP++}
+  const mm=$('#mm');mm&&(mm.style.display=MP<(r.totalPages||0)?'inline-block':'none')};
+ if(reset){MP=0;$('#msg').innerHTML='Loading…';return swr(url(0),r=>draw(r,true))}draw(await rb(url(MP)),false)}
 Object.assign(PAGES,{
  avatar(){return needConn()||`<h2>Avatar</h2><div class=avx><div class="card avl"><div id=bwrap class=busy><img id=bust alt=""></div>
   <div class=row style="justify-content:center;margin:8px 0">${[['avatar','Full'],['avatar-bust','Bust'],['avatar-headshot','Head']].map(([v,n])=>`<button class="btn alt sm${v==AVV?' sel':''}" data-v=${v} onclick="avView('${v}')">${n}</button>`).join('')}</div>
@@ -2179,7 +2604,7 @@ Object.assign(PAGES,{
 Object.assign(AFTER,{
  avatar(){if(S.connected)avLoad()},
  inbox(){if(S.connected)loadMsgs(true)},
- async groups(){if(!S.connected)return;const r=await rb(`https://groups.roblox.com/v1/users/${S.user.id}/groups/roles`);$('#gr').innerHTML=r.error?esc(r.error):'<table>'+(r.data||[]).map(x=>`<tr><td><b>${esc(x.group.name)}</b></td><td>${esc(x.role.name)}</td><td>${x.group.memberCount.toLocaleString()} members</td><td><button class="btn alt" onclick="open_('https://www.roblox.com/communities/${x.group.id}')">Open</button></td></tr>`).join('')+'</table>'},
+ groups(){if(!S.connected)return;swr(`https://groups.roblox.com/v1/users/${S.user.id}/groups/roles`,r=>{const el=$('#gr');if(el)el.innerHTML=r.error?esc(r.error):'<table>'+(r.data||[]).map(x=>`<tr><td><b>${esc(x.group.name)}</b></td><td>${esc(x.role.name)}</td><td>${x.group.memberCount.toLocaleString()} members</td><td><button class="btn alt" onclick="open_('https://www.roblox.com/communities/${x.group.id}')">Open</button></td></tr>`).join('')+'</table>'})},
  profile(){if(S.user||PU){prof();PU=''}},
  async rset(){if(!S.connected)return;rb(`https://users.roblox.com/v1/users/${S.user.id}`).then(r=>{$('#about')&&($('#about').value=r.description||'')});privLoad()}});
 // ---- right-click menu, hidden games / chats, private servers
@@ -2200,7 +2625,9 @@ function gameMenu(e,p){const g=GM[p]||{place:p,name:nameOf(p)},isF=S.favs.some(f
   [(S.later||[]).some(x=>x.place==p)?'🕒 Remove from Play later':'🕒 Play later',()=>laterToggle(g)],['🔀 Server hop',()=>hop(p)],...FR.filter(f=>f.status==2&&String(f.place)==String(p)&&f.job).slice(0,5).map(f=>['👥 Join '+f.display,()=>joinFriend(f.id)]),
   hd?['👁 Show in recommendations again',()=>unhideGame(p)]:['🙈 Hide from recommendations',()=>hideGame(g)],'-',
   ['🔗 Copy link',()=>copy('https://www.roblox.com/games/'+p)]])}
-function drawDisc(){const el=$('#disc');if(!el||!Array.isArray(DISC))return;const h=hidSet();
+let DP=null,DERR='';
+function streamDisc(){if(DP)return DP;DERR='';return DP=stream('discover',{},e=>{if(e.error){DERR=e.error}else if(e.sections&&(!e.cached||!DISC.length))DISC=e.sections;drawDisc()}).finally(()=>{DP=null;drawDisc()})}
+function drawDisc(){const el=$('#disc');if(!el||!Array.isArray(DISC))return;if(!DISC.length){el.innerHTML=DP?'<small>Loading recommendations…</small>':DERR?`<small>${esc(DERR)}</small>`:'';return}const h=hidSet();
  el.innerHTML=DISC.map(s=>({name:s.name,games:s.games.filter(g=>!h.has(String(g.place)))})).filter(s=>s.games.length).map(s=>`<h3>${esc(s.name)}</h3><div class=rs>${s.games.map(dtile).join('')}</div>`).join('')}
 async function hideGame(g){const l=(S.hidden_games||[]).filter(x=>x.place!=g.place);l.push({place:g.place,name:g.name||nameOf(g.place),icon:g.icon||''});
  await save({hidden_games:l},1);toast('Hidden from recommendations. Undo it in Hub Settings.',4000);drawDisc();refreshHome()}
@@ -2272,7 +2699,8 @@ async function pvMineP(s,i){const f=await pvFetch(s),e=$('#mp'+i);if(!e||f.err)r
  const ge=$('#mg'+i);if(ge&&!ge.textContent){const nm=(f.d.universe&&f.d.universe.name)||(pOf(s)&&await gName(pOf(s)));if(nm)ge.textContent='🎮 '+nm}
  const sb=(f.d&&f.d.subscription)||{};
  e.textContent=[sb.price!=null?(sb.price?'R$ '+sb.price+'/month':'Free'):'',sb.active===true?'renewal on':sb.active===false?'renewal off':'',sb.expiresAt?'until '+String(sb.expiresAt).slice(0,10):''].filter(Boolean).join(' · ')}
-async function pvLoad(p){const el=$('#pvr');el.innerHTML='Loading…';const r=await rb(`https://games.roblox.com/v1/games/${p}/private-servers`);if(r.error){el.innerHTML=esc(r.error);return}
+async function pvLoad(p){$('#pvr').innerHTML='Loading…';return swr(`https://games.roblox.com/v1/games/${p}/private-servers`,r=>{if(cur&&cur.place==p&&$('#pvr'))drawPv(p,r)})}
+function drawPv(p,r){const el=$('#pvr');if(r.error){el.innerHTML=esc(r.error);return}
  PVL=r.data||[];const me=S.user.id;
  el.innerHTML=PVL.length?'<table>'+PVL.map((s,i)=>{const o=s.owner||{},mine=o.id==me||o.userId==me;
   return `<tr><td><b>${esc(s.name||'Private server')}</b>${mine?' <span class=badge style="background:var(--green)">yours</span>':''}<small style="margin:0">by ${esc(o.displayName||o.name||'?')} · ${s.playing??0}/${s.maxPlayers??'?'} players</small></td><td style="text-align:right;white-space:nowrap"><button class="btn sm" onclick="pvJoinR(${p},${i})">Join</button>${mine?`<button class="btn alt sm" onclick="pvManage(PVL[${i}],${p})">⚙ Manage</button>`:''}<button class="btn alt sm" onclick="pvSaveR(${p},${i})">💾 Save</button></td></tr>`}).join('')+'</table>':'<small style="margin-top:8px">No private servers you can access for this game</small>';pvPriceLine(el,r)}
@@ -2329,8 +2757,8 @@ Object.assign(PAGES,{privs(){const l=S.privs||[],by={};l.forEach((x,i)=>(by[x.pl
  <div class=row style="margin:8px 0"><input id=pvl placeholder="Paste a private server link…" style="flex:1;min-width:240px"><input id=pvn placeholder="Label (optional)" style="width:170px"><button class=btn onclick="pvAddAny()">＋ Add</button></div>
  ${Object.entries(by).map(([p,a])=>`<h3 style="margin:12px 0 4px">${esc(nameOf(p))}</h3><table>${a.map(([x,i])=>`<tr><td><b>${esc(x.label||'Private server')}</b></td><td style="text-align:right;white-space:nowrap">${pvBtns(i)}</td></tr>`).join('')}</table>`).join('')||'<small>Nothing saved yet</small>'}</div>
  ${S.connected?'<div class=card><b>Servers you own or rent on Roblox</b><div id=pmine>Loading…</div></div>':needConn()}`}});
-Object.assign(AFTER,{async privs(){if(!S.connected)return;const r=await rb('https://games.roblox.com/v1/private-servers/my-private-servers'),el=$('#pmine');if(!el)return;if(r.error){el.innerHTML=esc(r.error);return}
- MYP=r.data||(Array.isArray(r)?r:[]);el.innerHTML=MYP.length?'<table>'+MYP.map((s,i)=>`<tr><td><b>${esc(s.name||'Private server')}</b><small id=mg${i} style="margin:0">${(()=>{const q=pOf(s),n=(s.game&&s.game.name)||s.gameName||(q&&nameOf(q)!=String(q)?nameOf(q):'');return n?'🎮 '+esc(n):''})()}</small><small id=mp${i} style="margin:0;color:var(--green)"></small></td><td style="text-align:right;white-space:nowrap"><button class="btn sm" onclick="pvJoinMine(${i})">▶ Join</button><button class="btn alt sm" onclick="pvManage(MYP[${i}],pOf(MYP[${i}]))">⚙ Manage</button></td></tr>`).join('')+'</table>':'<small>You do not own or rent any private servers</small>';MYP.forEach((s,i)=>{const q=pOf(s),e=$('#mg'+i);if(q&&e&&!e.textContent)gName(q).then(n=>{e.textContent='🎮 '+n})});MYP.slice(0,15).forEach(pvMineP)}});
+Object.assign(AFTER,{privs(){if(!S.connected)return;swr('https://games.roblox.com/v1/private-servers/my-private-servers',r=>{const el=$('#pmine');if(!el)return;if(r.error){el.innerHTML=esc(r.error);return}
+ MYP=r.data||(Array.isArray(r)?r:[]);el.innerHTML=MYP.length?'<table>'+MYP.map((s,i)=>`<tr><td><b>${esc(s.name||'Private server')}</b><small id=mg${i} style="margin:0">${(()=>{const q=pOf(s),n=(s.game&&s.game.name)||s.gameName||(q&&nameOf(q)!=String(q)?nameOf(q):'');return n?'🎮 '+esc(n):''})()}</small><small id=mp${i} style="margin:0;color:var(--green)"></small></td><td style="text-align:right;white-space:nowrap"><button class="btn sm" onclick="pvJoinMine(${i})">▶ Join</button><button class="btn alt sm" onclick="pvManage(MYP[${i}],pOf(MYP[${i}]))">⚙ Manage</button></td></tr>`).join('')+'</table>':'<small>You do not own or rent any private servers</small>';MYP.forEach((s,i)=>{const q=pOf(s),e=$('#mg'+i);if(q&&e&&!e.textContent)gName(q).then(n=>{e.textContent='🎮 '+n})});MYP.slice(0,15).forEach(pvMineP)})}});
 // -- empty-space context menu
 function airMenu(e){const sel=String(getSelection()||'').trim(),lj=S.history&&S.history.find(x=>x.job||x.code),it=[];
  if(sel)it.push(['📋 Copy selection',()=>copy(sel)],'-');
@@ -2366,13 +2794,13 @@ function cmdk(){if($('#modal'))return $('#modal').remove();const m=document.crea
   CML=out.slice(0,12);$('#cl2').innerHTML=CML.map((x,i)=>`<a class=cmd onclick="cmRun(${i})">${esc(x.t)}</a>`).join('')};
  inp.oninput=draw;inp.onkeydown=e=>{if(e.key=='Enter')cmRun(0)};draw();inp.focus()}
 document.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()=='k'){e.preventDefault();cmdk()}else if(e.key=='Escape'){$('#modal')&&$('#modal').remove()}else if(e.key=='/'&&!/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName)){e.preventDefault();$('#ts')&&$('#ts').focus()}});
-let BRKN={},LIMD='',DOCR=[];
-const loadFriends=async()=>{const l=await api('friends');return Array.isArray(l)?setFriends(l):FR};
+let BRKN={},DOCR=[];
+const loadFriends=async()=>{await streamFriends();return FR};
 
 // ---- friend nicknames (shown only inside Sober Hub)
 async function setNick(id,clear){const f=FR.find(x=>x.id==id);if(!f)return;const N={...(S.nicks||{})};
  if(clear)delete N[id];else{const n=(await askText('Nickname for '+(f.real||f.display)+'. It is only shown inside Sober Hub.',f.nick?f.display:'',{title:'Set nickname',ok:'Save'})||'').trim().slice(0,30);if(!n)return;N[id]=n}
- await save({nicks:N},1);toast(clear?'Nickname removed':'Nickname saved');await loadFriends();load()}
+ await save({nicks:N},1);const real=f.real||f.display;FM.set(id,{...f,display:N[id]||real,real:N[id]?real:undefined,nick:!!N[id]});setFriends([...FM.values()]);toast(clear?'Nickname removed':'Nickname saved');load()}
 
 // ---- play later
 async function laterToggle(g){if(!g||!g.place)return;const old=S.later||[],l=old.filter(x=>x.place!=g.place),had=l.length!=old.length;if(!had)l.push({place:+g.place,name:g.name||nameOf(g.place),icon:g.icon||''});
@@ -2391,18 +2819,31 @@ async function hop(p){toast('Looking for a fresh server…',4000);const a=await 
 function remind(title,body){if((S.opts||{}).nsound!='0')chime(true);toast(title+' - '+body,9000);api('dnotify',{title,body,icon:''})}
 function breakCheck(){const o=S.opts||{};if(!ACT.length){BRKN={};return}
  if(o.brk=='1'){const bm=Math.max(5,+o.brkmin||60)*60;for(const a of ACT){const n=BRKN[a.place]||bm;if(a.secs>=n){BRKN[a.place]=a.secs+bm;remind('Time for a break','You have been playing '+a.name+' for '+fmt(a.secs)+'. Stretch, drink some water and rest your eyes.')}}}
- const lim=(+o.lim||0)*60;if(lim>0&&LIMD!=lk(new Date())){const t=todaySecs()+ACT.reduce((s,a)=>s+a.secs,0);if(t>=lim){LIMD=lk(new Date());remind('Daily play limit reached','You have played '+fmt(t)+' today. Your limit is '+fmt(lim)+'.')}}}
+}
+// The daily limit is enforced by the backend; the page only warns, and offers snooze or off.
+let LIMK=null,LIMW=false;
+async function limitPoll(){const r=await api('limit');if(r.error)return;
+ if(LIMK!=null&&r.kills>LIMK)limitBox();LIMK=r.kills;
+ if(r.warn&&!LIMW){if((S.opts||{}).nsound!='0')chime(true);ncard({cls:'online',ms:55000,icon:'⏳',title:'Sober closes in 1 minute',text:'Your daily limit is nearly used up',sub:'Unsaved progress in the game may be lost',btn:'Remind later',act:limitSnooze})}
+ LIMW=r.warn}
+async function limitSnooze(){const r=await api('limit_snooze',{});$('#modal')&&$('#modal').remove();if(r.error)return toast(r.error);toast('OK, reminding you again in 15 minutes',4000);S=await api('state')}
+async function limitOff(){await api('limit_off',{});$('#modal')&&$('#modal').remove();S=await api('state');toast('Daily limit turned off',4000);if(tab=='hub')go('hub')}
+function limitBox(){$('#modal')&&$('#modal').remove();const m=document.createElement('div');m.id='modal';m.style='position:fixed;inset:0;background:#000b;z-index:50;display:flex;align-items:center;justify-content:center';
+ m.innerHTML=`<div class=card style="width:min(420px,92vw);margin:0;text-align:center"><h3 style="margin:0 0 8px">⏳ Daily play limit reached</h3><p>Sober stays closed for the rest of today unless you choose Remind later or turn the limit off.</p><button class=btn onclick="limitSnooze()">Remind later (15 min)</button><button class="btn alt" onclick="limitOff()">Turn limit off</button><button class="btn alt" onclick="$('#modal').remove()">Stay closed</button></div>`;document.body.appendChild(m)}
 
 // ---- health check
-async function doctor(b){b.disabled=true;const el=$('#docr');el.innerHTML='Checking…';const r=await api('doctor',{});b.disabled=false;if(!$('#docr'))return;if(r.error){el.textContent=r.error;return}DOCR=r;
- el.innerHTML=`<table>${r.map(x=>`<tr><td style="width:32px">${{ok:'✅',warn:'⚠️',bad:'❌'}[x.state]||'•'}</td><td><b>${esc(x.name)}</b><small style="margin:0">${esc(x.detail)}</small></td></tr>`).join('')}</table><button class="btn alt sm" style="margin-top:8px" onclick="docCopy()">Copy report</button>`}
+async function doctor(b){b.disabled=true;$('#docr').innerHTML='Checking…';const got=[];let err='';
+ await stream('doctor',{},e=>{if(e.error){err=e.error;return}got[e.at]=e.rows;DOCR=got.filter(Boolean).flat();drawDoctor()});
+ b.disabled=false;if(err&&$('#docr'))$('#docr').textContent=err}
+function drawDoctor(){const el=$('#docr');if(!el)return;
+ el.innerHTML=`<table>${DOCR.map(x=>`<tr><td style="width:32px">${{ok:'✅',warn:'⚠️',bad:'❌'}[x.state]||'•'}</td><td><b>${esc(x.name)}</b><small style="margin:0">${esc(x.detail)}</small></td></tr>`).join('')}</table><button class="btn alt sm" style="margin-top:8px" onclick="docCopy()">Copy report</button>`}
 const docCopy=()=>copy(DOCR.map(x=>({ok:'OK',warn:'WARN',bad:'FAIL'}[x.state]||'?')+' - '+x.name+': '+x.detail).join('\n'));
 
 async function setSober(k,v){const s0=await api('sober');if(s0&&s0.running){if(!await ask('Sober is running and can overwrite this change when it closes. Close Sober now and apply?',{ok:'Close Sober & apply',title:'Sober is running'}))return go('sober');await api('sober_kill',{});await new Promise(r=>setTimeout(r,1500))}
  const r=await api('sober_set',{[k]:v});toast(r.error||'Saved - start Sober to apply',4000);go('sober')}
 async function robuxPoll(){if(!S.connected||!S.user||document.hidden)return;const r=await api('robux');if(r.error||r.robux==null)return;S.user.robux=r.robux;const e=$('#rbx');if(e)e.textContent='R$ '+r.robux.toLocaleString();else load()}
 setInterval(robuxPoll,30000);addEventListener('focus',robuxPoll);
-load().then(()=>{robuxPoll();updPoll();setInterval(updPoll,60000);chatWatch();setInterval(chatWatch,45000);pollActive();setInterval(pollActive,5000);watch();setInterval(watch,30000)});
+load().then(()=>{robuxPoll();updPoll();setInterval(updPoll,60000);chatWatch();setInterval(chatWatch,20000);pollActive();setInterval(pollActive,5000);watch();setInterval(watch,10000)});
 </script></body></html>"""
 
 def install_shortcut():
@@ -2428,6 +2869,7 @@ if __name__ == "__main__":
     PORT[0] = srv.server_port
     col_recover()
     threading.Thread(target=_upd_loop, daemon=True).start()
+    threading.Thread(target=_limit_loop, daemon=True).start()
     serving = False
     try:
         import webview   # optional (pip install pywebview): native window without an address bar
